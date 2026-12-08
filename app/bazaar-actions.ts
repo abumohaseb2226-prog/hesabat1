@@ -4,11 +4,11 @@ import { prisma } from '@/lib/prisma'
 import { revalidatePath } from 'next/cache'
 import { getServerSession } from 'next-auth'
 import { authOptions } from '@/auth'
-import { postSalesOrderToLedger } from '@/lib/accounting-engine'
+import { postSalesOrderToLedger, removeAutoEntriesByReferences } from '@/lib/accounting-engine'
 
 interface BazaarOrderItem {
   productId: string
-  quantity: number // يمكن أن تكون سالبة (مرتجع/استبدال) أو موجبة (بيع)
+  quantity: number
   price: number
   discountPercent?: number
 }
@@ -37,7 +37,7 @@ async function checkAuthorizedUser() {
   }
 
   const user = await prisma.user.findUnique({
-    where: { id: session.user.image as string }
+    where: { id: session.user.image as string },
   })
 
   if (!user || !['ADMIN', 'OWNER', 'ACCOUNTANT'].includes(user.role)) {
@@ -47,7 +47,6 @@ async function checkAuthorizedUser() {
   return user
 }
 
-// جلب كتالوج كل الأصناف النشطة لتخزينها محلياً والعمل بها أوفلاين
 export async function getBazaarProductsCatalog() {
   try {
     const products = await prisma.product.findMany({
@@ -59,14 +58,14 @@ export async function getBazaarProductsCatalog() {
         cost: true,
         currentStock: true,
         description: true,
-        status: true
+        status: true,
       },
-      orderBy: { modelNo: 'asc' }
+      orderBy: { modelNo: 'asc' },
     })
 
     return {
       success: true,
-      products: JSON.parse(JSON.stringify(products))
+      products: JSON.parse(JSON.stringify(products)),
     }
   } catch (error: any) {
     console.error('Error fetching bazaar products catalog:', error)
@@ -74,11 +73,10 @@ export async function getBazaarProductsCatalog() {
   }
 }
 
-// تهيئة عميل وخزنة ومخزن البازار الافتراضي مع جلب كل الخزن والمخازن (متوافق حرفياً مع واجهة البازار)
 export async function getOrCreateBazaarDefaults() {
   try {
     let customer = await prisma.customer.findFirst({
-      where: { name: 'البازار' }
+      where: { name: 'البازار' },
     })
 
     if (!customer) {
@@ -87,51 +85,50 @@ export async function getOrCreateBazaarDefaults() {
           name: 'البازار',
           code: 'BAZAAR-001',
           source: 'BAZAAR',
-          address: 'مبيعات البازار المباشرة'
-        }
+          address: 'مبيعات البازار المباشرة',
+        },
       })
     }
 
     let defaultSafe = await prisma.safe.findFirst({
-      where: { name: 'خزنة البازار' }
+      where: { name: 'خزنة البازار' },
     })
 
     if (!defaultSafe) {
       defaultSafe = await prisma.safe.create({
         data: {
-          name: 'خزنة البازار'
-        }
+          name: 'خزنة البازار',
+        },
       })
     }
 
-    // تهيئة المخزن الرئيسي الافتراضي
-    let defaultWarehouse = await (prisma as any).warehouse.findFirst({
-      where: { isDefault: true }
+    let defaultWarehouse = await prisma.warehouse.findFirst({
+      where: { isDefault: true },
     })
 
     if (!defaultWarehouse) {
-      defaultWarehouse = await (prisma as any).warehouse.findFirst({
-        where: { name: 'المخزن الرئيسي' }
+      defaultWarehouse = await prisma.warehouse.findFirst({
+        where: { name: 'المخزن الرئيسي' },
       })
     }
 
     if (!defaultWarehouse) {
-      defaultWarehouse = await (prisma as any).warehouse.create({
+      defaultWarehouse = await prisma.warehouse.create({
         data: {
           name: 'المخزن الرئيسي',
           code: 'WH-01',
           location: 'المقر الرئيسي / المعرض',
-          isDefault: true
-        }
+          isDefault: true,
+        },
       })
     }
 
     const allSafes = await prisma.safe.findMany({
-      orderBy: { name: 'asc' }
+      orderBy: { name: 'asc' },
     })
 
-    const allWarehouses = await (prisma as any).warehouse.findMany({
-      orderBy: { name: 'asc' }
+    const allWarehouses = await prisma.warehouse.findMany({
+      orderBy: { name: 'asc' },
     })
 
     return {
@@ -143,7 +140,7 @@ export async function getOrCreateBazaarDefaults() {
       defaultWarehouseId: defaultWarehouse.id,
       defaultWarehouseName: defaultWarehouse.name,
       allSafes: JSON.parse(JSON.stringify(allSafes)),
-      allWarehouses: JSON.parse(JSON.stringify(allWarehouses))
+      allWarehouses: JSON.parse(JSON.stringify(allWarehouses)),
     }
   } catch (error: any) {
     console.error('Error getting bazaar defaults:', error)
@@ -151,7 +148,6 @@ export async function getOrCreateBazaarDefaults() {
   }
 }
 
-// حفظ مجموعة الأوردرات دفعة واحدة مع دعم التوزيع على الخزن والكميات السالبة وخصم المخزن المختار والترحيل المحاسبي
 export async function saveBulkBazaarOrders(payload: {
   orders: PendingBazaarOrder[]
   userId: string
@@ -168,149 +164,156 @@ export async function saveBulkBazaarOrders(payload: {
 
     const customer = await prisma.customer.findUnique({
       where: { id: customerId },
-      select: { name: true }
+      select: { name: true },
     })
 
     const allSafesList = await prisma.safe.findMany({
-      select: { id: true, name: true }
+      select: { id: true, name: true },
     })
     const safeNameMap = new Map<string, string>()
-    allSafesList.forEach(s => safeNameMap.set(s.id, s.name))
+    allSafesList.forEach((s) => safeNameMap.set(s.id, s.name))
 
-    const allProductIds = Array.from(new Set(orders.flatMap(o => o.items.map(it => it.productId))))
+    const allProductIds = Array.from(new Set(orders.flatMap((o) => o.items.map((it) => it.productId))))
     const dbProducts = await prisma.product.findMany({
       where: { id: { in: allProductIds } },
-      select: { id: true, cost: true }
+      select: { id: true, cost: true },
     })
     const costMap = new Map<string, number>()
-    dbProducts.forEach(p => costMap.set(p.id, p.cost || 0))
+    dbProducts.forEach((p) => costMap.set(p.id, p.cost || 0))
 
     const createdOrderNumbers: number[] = []
 
-    await prisma.$transaction(async (tx) => {
-      // المخزن الافتراضي كخيار احتياطي
-      let fallbackWarehouseId = defaultWarehouseId
-      if (!fallbackWarehouseId) {
-        const defWh = await (tx as any).warehouse.findFirst({ where: { isDefault: true } })
-        fallbackWarehouseId = defWh?.id
-      }
+    await prisma.$transaction(
+      async (tx) => {
+        let fallbackWarehouseId = defaultWarehouseId
+        if (!fallbackWarehouseId) {
+          const defWh = await tx.warehouse.findFirst({ where: { isDefault: true } })
+          fallbackWarehouseId = defWh?.id
+        }
 
-      for (const ord of orders) {
-        if (!ord.items || ord.items.length === 0) continue
-
-        const primarySafeId = ord.paymentSplits?.[0]?.safeId || defaultSafeId
-        const activeWarehouseId = ord.warehouseId || fallbackWarehouseId
-
-        // 1. إنشاء الأوردر
-        const newOrder = await tx.order.create({
-          data: {
-            userId,
-            customerId,
-            safeId: primarySafeId,
-            totalAmount: ord.totalAmount,
-            deposit: ord.totalAmount,
-            currency: 'EGP',
-            notes: ord.notes || 'فاتورة مبيعات سريعة - نمط البازار',
-            items: {
-              create: ord.items.map(it => ({
-                productId: it.productId,
-                quantity: it.quantity,
-                price: it.price,
-                discountPercent: it.discountPercent || 0
-              }))
-            }
-          }
+        const bazaarCenter = await tx.costCenter.findFirst({
+          where: { code: 'CC-03' },
+          select: { id: true },
         })
 
-        createdOrderNumbers.push(newOrder.orderNo)
+        for (const ord of orders) {
+          if (!ord.items || ord.items.length === 0) continue
 
-        // 2. تحديث المخزون الكلي ومخزون المستودع المحدد (WarehouseStock) وحساب التكلفة
-        let totalCogs = 0
-        for (const it of ord.items) {
-          await tx.product.update({
-            where: { id: it.productId },
+          const primarySafeId = ord.paymentSplits?.[0]?.safeId || defaultSafeId
+          const activeWarehouseId = ord.warehouseId || fallbackWarehouseId
+
+          const newOrder = await tx.order.create({
             data: {
-              currentStock: { decrement: it.quantity }
-            }
+              userId,
+              customerId,
+              safeId: primarySafeId,
+              warehouseId: activeWarehouseId || null,
+              totalAmount: ord.totalAmount,
+              deposit: ord.totalAmount,
+              currency: 'EGP',
+              notes: ord.notes || 'فاتورة مبيعات سريعة - نمط البازار',
+              items: {
+                create: ord.items.map((it) => ({
+                  productId: it.productId,
+                  quantity: it.quantity,
+                  price: it.price,
+                  discountPercent: it.discountPercent || 0,
+                })),
+              },
+            },
           })
 
-          if (activeWarehouseId) {
-            await (tx as any).warehouseStock.upsert({
-              where: {
-                warehouseId_productId: {
+          createdOrderNumbers.push(newOrder.orderNo)
+
+          let totalCogs = 0
+          for (const it of ord.items) {
+            await tx.product.update({
+              where: { id: it.productId },
+              data: {
+                currentStock: { decrement: it.quantity },
+              },
+            })
+
+            if (activeWarehouseId) {
+              await tx.warehouseStock.upsert({
+                where: {
+                  warehouseId_productId: {
+                    warehouseId: activeWarehouseId,
+                    productId: it.productId,
+                  },
+                },
+                update: {
+                  quantity: { decrement: it.quantity },
+                },
+                create: {
                   warehouseId: activeWarehouseId,
-                  productId: it.productId
-                }
-              },
-              update: {
-                quantity: { decrement: it.quantity }
-              },
-              create: {
-                warehouseId: activeWarehouseId,
-                productId: it.productId,
-                quantity: -it.quantity
-              }
-            })
+                  productId: it.productId,
+                  quantity: -it.quantity,
+                },
+              })
+            }
+
+            const unitCost = costMap.get(it.productId) || 0
+            if (it.quantity > 0) {
+              totalCogs += unitCost * it.quantity
+            }
           }
 
-          const unitCost = costMap.get(it.productId) || 0
-          if (it.quantity > 0) {
-            totalCogs += (unitCost * it.quantity)
+          const splits =
+            ord.paymentSplits && ord.paymentSplits.length > 0
+              ? ord.paymentSplits.filter((s) => s.amount !== 0)
+              : [{ safeId: defaultSafeId, amount: ord.totalAmount }]
+
+          for (const split of splits) {
+            if (split.amount > 0) {
+              await tx.payment.create({
+                data: {
+                  type: 'IN',
+                  amount: split.amount,
+                  currency: 'EGP',
+                  safeId: split.safeId,
+                  customerId: customerId,
+                  userId: userId,
+                  description: `تحصيل نقدي لأوردر بازار #${newOrder.orderNo}`,
+                },
+              })
+            } else if (split.amount < 0) {
+              await tx.payment.create({
+                data: {
+                  type: 'OUT',
+                  amount: Math.abs(split.amount),
+                  currency: 'EGP',
+                  safeId: split.safeId,
+                  customerId: customerId,
+                  userId: userId,
+                  description: `استرداد نقدي لمرتجع بازار #${newOrder.orderNo}`,
+                },
+              })
+            }
           }
+
+          await postSalesOrderToLedger(tx, {
+            orderId: newOrder.id,
+            orderNo: newOrder.orderNo,
+            customerId,
+            customerName: customer?.name || 'البازار',
+            totalAmount: ord.totalAmount,
+            depositPaid: ord.totalAmount,
+            safeId: primarySafeId,
+            safeName: safeNameMap.get(primarySafeId) || 'خزنة البازار',
+            cogsAmount: Math.max(0, totalCogs),
+            isBazaar: true,
+            costCenterId: bazaarCenter?.id || null,
+            date: new Date(),
+            userId,
+          })
         }
-
-        // 3. إنشاء حركات الخزنة حسب التوزيع
-        const splits = (ord.paymentSplits && ord.paymentSplits.length > 0)
-          ? ord.paymentSplits.filter(s => s.amount !== 0)
-          : [{ safeId: defaultSafeId, amount: ord.totalAmount }]
-
-        for (const split of splits) {
-          if (split.amount > 0) {
-            await tx.payment.create({
-              data: {
-                type: 'IN',
-                amount: split.amount,
-                currency: 'EGP',
-                safeId: split.safeId,
-                customerId: customerId,
-                userId: userId,
-                description: `تحصيل نقدي لأوردر بازار #${newOrder.orderNo}`
-              }
-            })
-          } else if (split.amount < 0) {
-            await tx.payment.create({
-              data: {
-                type: 'OUT',
-                amount: Math.abs(split.amount),
-                currency: 'EGP',
-                safeId: split.safeId,
-                customerId: customerId,
-                userId: userId,
-                description: `استرداد نقدي لمرتجع بازار #${newOrder.orderNo}`
-              }
-            })
-          }
-        }
-
-        // 4. الترحيل الآلي المحاسبي إلى دفتر الأستاذ العام
-        await postSalesOrderToLedger(tx, {
-          orderId: newOrder.id,
-          orderNo: newOrder.orderNo,
-          customerId,
-          customerName: customer?.name || 'البازار',
-          totalAmount: ord.totalAmount,
-          depositPaid: ord.totalAmount,
-          safeId: primarySafeId,
-          safeName: safeNameMap.get(primarySafeId) || 'خزنة البازار',
-          cogsAmount: Math.max(0, totalCogs),
-          date: new Date(),
-          userId
-        })
+      },
+      {
+        maxWait: 30000,
+        timeout: 90000,
       }
-    }, {
-      maxWait: 30000,
-      timeout: 90000
-    })
+    )
 
     revalidatePath('/')
     revalidatePath('/orders/list')
@@ -320,13 +323,14 @@ export async function saveBulkBazaarOrders(payload: {
     revalidatePath('/admin/reports/bazaar')
     revalidatePath('/admin/reports/financial')
     revalidatePath('/admin/journal-entries')
+    revalidatePath('/admin/chart-of-accounts')
     revalidatePath('/today-summary')
 
     return {
       success: true,
       count: createdOrderNumbers.length,
       orderNumbers: createdOrderNumbers,
-      message: `تم بنجاح حفظ ${createdOrderNumbers.length} أوردر وتوزيع النقدية وتحديث المخزون ودفتر الأستاذ بدقة.`
+      message: `تم بنجاح حفظ ${createdOrderNumbers.length} أوردر وتوزيع النقدية وتحديث المخزون ودفتر الأستاذ بدقة.`,
     }
   } catch (error: any) {
     console.error('Error saving bulk bazaar orders:', error)
@@ -334,9 +338,6 @@ export async function saveBulkBazaarOrders(payload: {
   }
 }
 
-// =========================================================================
-// تقرير البازار الشامل (مطابق 100% مع دفتر أستاذ الخزينة والمصروفات)
-// =========================================================================
 export async function getBazaarReport(startDateStr?: string, endDateStr?: string) {
   try {
     await checkAuthorizedUser()
@@ -352,7 +353,7 @@ export async function getBazaarReport(startDateStr?: string, endDateStr?: string
     endDate.setHours(23, 59, 59, 999)
 
     const bazaarSafe = await prisma.safe.findFirst({
-      where: { name: 'خزنة البازار' }
+      where: { name: 'خزنة البازار' },
     })
 
     const orders = await prisma.order.findMany({
@@ -361,19 +362,19 @@ export async function getBazaarReport(startDateStr?: string, endDateStr?: string
         OR: [
           { customer: { name: 'البازار' } },
           { customer: { source: 'BAZAAR' } },
-          { notes: { contains: 'بازار' } }
-        ]
+          { notes: { contains: 'بازار' } },
+        ],
       },
       include: {
         user: { select: { id: true, name: true, code: true } },
         safe: true,
         items: {
           include: {
-            product: { select: { modelNo: true, color: true } }
-          }
-        }
+            product: { select: { modelNo: true, color: true } },
+          },
+        },
       },
-      orderBy: { createdAt: 'desc' }
+      orderBy: { createdAt: 'desc' },
     })
 
     const allExistingBazaarOrders = await prisma.order.findMany({
@@ -381,17 +382,17 @@ export async function getBazaarReport(startDateStr?: string, endDateStr?: string
         OR: [
           { customer: { name: 'البازار' } },
           { customer: { source: 'BAZAAR' } },
-          { notes: { contains: 'بازار' } }
-        ]
+          { notes: { contains: 'بازار' } },
+        ],
       },
-      select: { orderNo: true }
+      select: { orderNo: true },
     })
-    const existingOrderNos = new Set(allExistingBazaarOrders.map(o => o.orderNo))
+    const existingOrderNos = new Set(allExistingBazaarOrders.map((o) => o.orderNo))
 
     const paymentsOrConditions: any[] = [
       { customer: { name: 'البازار' } },
       { customer: { source: 'BAZAAR' } },
-      { description: { contains: 'بازار' } }
+      { description: { contains: 'بازار' } },
     ]
 
     if (bazaarSafe) {
@@ -402,18 +403,18 @@ export async function getBazaarReport(startDateStr?: string, endDateStr?: string
     const payments = await prisma.payment.findMany({
       where: {
         createdAt: { gte: startDate, lte: endDate },
-        OR: paymentsOrConditions
+        OR: paymentsOrConditions,
       },
       include: {
         user: { select: { id: true, name: true, code: true } },
         safe: true,
-        targetSafe: true
+        targetSafe: true,
       },
-      orderBy: { createdAt: 'desc' }
+      orderBy: { createdAt: 'desc' },
     })
 
     const orphanedPaymentIds: string[] = []
-    const validPayments = payments.filter(pay => {
+    const validPayments = payments.filter((pay) => {
       const match = pay.description?.match(/#(\d+)/)
       if (match && (pay.description?.includes('أوردر') || pay.description?.includes('فاتورة'))) {
         const orderNo = parseInt(match[1], 10)
@@ -427,21 +428,26 @@ export async function getBazaarReport(startDateStr?: string, endDateStr?: string
     })
 
     if (orphanedPaymentIds.length > 0) {
-      await prisma.payment.deleteMany({
-        where: { id: { in: orphanedPaymentIds } }
-      }).catch(err => console.error('Error cleaning up orphaned payments:', err))
+      await prisma.payment
+        .deleteMany({
+          where: { id: { in: orphanedPaymentIds } },
+        })
+        .catch((err) => console.error('Error cleaning up orphaned payments:', err))
     }
 
     const totalOrdersCount = orders.length
     const totalSalesAmount = orders.reduce((sum, o) => sum + o.totalAmount, 0)
-    const totalPiecesCount = orders.reduce((sum, o) => sum + o.items.reduce((s, it) => s + it.quantity, 0), 0)
+    const totalPiecesCount = orders.reduce(
+      (sum, o) => sum + o.items.reduce((s, it) => s + it.quantity, 0),
+      0
+    )
 
     const safesMap: { [safeName: string]: any } = {}
 
     let totalCashIn = 0
     let totalCashOut = 0
 
-    validPayments.forEach(pay => {
+    validPayments.forEach((pay) => {
       let inAmt = 0
       let outAmt = 0
       let activeSafeName = pay.safe?.name || 'غير محددة'
@@ -470,19 +476,19 @@ export async function getBazaarReport(startDateStr?: string, endDateStr?: string
           totalIn: 0,
           totalOut: 0,
           net: 0,
-          byEmployee: {}
+          byEmployee: {},
         }
       }
 
       safesMap[activeSafeName].totalIn += inAmt
       safesMap[activeSafeName].totalOut += outAmt
-      safesMap[activeSafeName].net += (inAmt - outAmt)
+      safesMap[activeSafeName].net += inAmt - outAmt
 
       const uName = pay.user?.name || 'النظام'
       if (!safesMap[activeSafeName].byEmployee[uName]) {
         safesMap[activeSafeName].byEmployee[uName] = 0
       }
-      safesMap[activeSafeName].byEmployee[uName] += (inAmt - outAmt)
+      safesMap[activeSafeName].byEmployee[uName] += inAmt - outAmt
     })
 
     const netCash = totalCashIn - totalCashOut
@@ -490,7 +496,7 @@ export async function getBazaarReport(startDateStr?: string, endDateStr?: string
 
     const employeesMap: { [userId: string]: any } = {}
 
-    orders.forEach(ord => {
+    orders.forEach((ord) => {
       const uId = ord.user.id
       if (!employeesMap[uId]) {
         employeesMap[uId] = {
@@ -500,7 +506,7 @@ export async function getBazaarReport(startDateStr?: string, endDateStr?: string
           ordersCount: 0,
           totalSales: 0,
           piecesCount: 0,
-          safesCollected: {}
+          safesCollected: {},
         }
       }
 
@@ -509,12 +515,13 @@ export async function getBazaarReport(startDateStr?: string, endDateStr?: string
       employeesMap[uId].piecesCount += ord.items.reduce((s, it) => s + it.quantity, 0)
     })
 
-    validPayments.forEach(pay => {
+    validPayments.forEach((pay) => {
       const uId = pay.user?.id
       if (!uId) return
 
       const safeName = pay.safe?.name || 'غير محددة'
-      const netAmount = (pay.type === 'IN' || pay.type === 'PAYMENT_COLLECTION') ? pay.amount : -pay.amount
+      const netAmount =
+        pay.type === 'IN' || pay.type === 'PAYMENT_COLLECTION' ? pay.amount : -pay.amount
 
       if (!employeesMap[uId]) {
         employeesMap[uId] = {
@@ -524,7 +531,7 @@ export async function getBazaarReport(startDateStr?: string, endDateStr?: string
           ordersCount: 0,
           totalSales: 0,
           piecesCount: 0,
-          safesCollected: {}
+          safesCollected: {},
         }
       }
 
@@ -534,9 +541,11 @@ export async function getBazaarReport(startDateStr?: string, endDateStr?: string
       employeesMap[uId].safesCollected[safeName] += netAmount
     })
 
-    const employeesSummary = Object.values(employeesMap).sort((a: any, b: any) => b.totalSales - a.totalSales)
+    const employeesSummary = Object.values(employeesMap).sort(
+      (a: any, b: any) => b.totalSales - a.totalSales
+    )
 
-    const formattedOrders = orders.map(ord => ({
+    const formattedOrders = orders.map((ord) => ({
       id: ord.id,
       orderNo: ord.orderNo,
       createdAt: ord.createdAt,
@@ -544,7 +553,7 @@ export async function getBazaarReport(startDateStr?: string, endDateStr?: string
       totalAmount: ord.totalAmount,
       piecesCount: ord.items.reduce((s, it) => s + it.quantity, 0),
       notes: ord.notes || '',
-      itemsDetails: ord.items.map(it => `${it.product.modelNo} (${it.quantity})`).join(', ')
+      itemsDetails: ord.items.map((it) => `${it.product.modelNo} (${it.quantity})`).join(', '),
     }))
 
     return {
@@ -557,12 +566,12 @@ export async function getBazaarReport(startDateStr?: string, endDateStr?: string
           totalPiecesCount,
           totalCashIn,
           totalCashOut,
-          netCash
+          netCash,
         },
         employeesSummary,
         safesSummary,
-        orders: formattedOrders
-      }
+        orders: formattedOrders,
+      },
     }
   } catch (error: any) {
     console.error('Error generating bazaar report:', error)
@@ -570,86 +579,83 @@ export async function getBazaarReport(startDateStr?: string, endDateStr?: string
   }
 }
 
-// =========================================================================
-// دالة حذف الأوردر المتكاملة
-// =========================================================================
 export async function deleteOrder(orderId: string) {
   try {
     const order = await prisma.order.findUnique({
       where: { id: orderId },
       include: {
-        items: true
-      }
+        items: true,
+      },
     })
 
     if (!order) {
-      return { success: false, error: 'الأوردر غير موجود' };
+      return { success: false, error: 'الأوردر غير موجود' }
     }
 
-    await prisma.$transaction(async (tx) => {
-      // 1. إعادة رصيد المخزون للأصناف
-      for (const item of order.items) {
-        await tx.product.update({
-          where: { id: item.productId },
-          data: {
-            currentStock: { increment: item.quantity }
+    await prisma.$transaction(
+      async (tx) => {
+        let targetWhId = order.warehouseId
+        if (!targetWhId) {
+          const defWh = await tx.warehouse.findFirst({ where: { isDefault: true } })
+          targetWhId = defWh?.id || null
+        }
+
+        for (const item of order.items) {
+          await tx.product.update({
+            where: { id: item.productId },
+            data: {
+              currentStock: { increment: item.quantity },
+            },
+          })
+
+          if (targetWhId) {
+            await tx.warehouseStock.updateMany({
+              where: { warehouseId: targetWhId, productId: item.productId },
+              data: { quantity: { increment: item.quantity } },
+            })
           }
+        }
+
+        await tx.fulfillmentLog.deleteMany({
+          where: { orderItem: { orderId: order.id } },
         })
+
+        await tx.returnItem.deleteMany({
+          where: {
+            orderItemId: { in: order.items.map((i) => i.id) },
+          },
+        })
+
+        await tx.returnOrder.deleteMany({
+          where: {
+            OR: [{ originalOrderId: order.id }, { newOrderId: order.id }],
+          },
+        })
+
+        await tx.orderItem.deleteMany({
+          where: { orderId: order.id },
+        })
+
+        await tx.payment.deleteMany({
+          where: {
+            OR: [
+              { description: { contains: `#${order.orderNo}` } },
+              { description: { contains: ` ${order.orderNo}` } },
+            ],
+          },
+        })
+
+        await removeAutoEntriesByReferences(tx, [`ORD-${order.orderNo}`, `COGS-ORD-${order.orderNo}`])
+
+        await tx.order.delete({
+          where: { id: order.id },
+        })
+      },
+      {
+        maxWait: 15000,
+        timeout: 30000,
       }
-
-      // 2. حذف سجلات التنفيذ والمرتجعات
-      await tx.fulfillmentLog.deleteMany({
-        where: { orderItem: { orderId: order.id } }
-      })
-
-      await tx.returnItem.deleteMany({
-        where: {
-          orderItemId: { in: order.items.map(i => i.id) }
-        }
-      })
-
-      await tx.returnOrder.deleteMany({
-        where: {
-          OR: [
-            { originalOrderId: order.id },
-            { newOrderId: order.id }
-          ]
-        }
-      })
-
-      // 3. حذف بنود الأوردر
-      await tx.orderItem.deleteMany({
-        where: { orderId: order.id }
-      })
-
-      // 4. حذف جميع حركات النقدية المرتبطة بهذا الأوردر من جدول Payment
-      await tx.payment.deleteMany({
-        where: {
-          OR: [
-            { description: { contains: `#${order.orderNo}` } },
-            { description: { contains: ` ${order.orderNo}` } }
-          ]
-        }
-      })
-
-      // 5. حذف القيود المحاسبية لدفتر الأستاذ المرتبطة بالأوردر
-      await (tx as any).journalEntry.deleteMany({
-        where: {
-          OR: [
-            { reference: `ORD-${order.orderNo}` },
-            { reference: `COGS-ORD-${order.orderNo}` }
-          ]
-        }
-      })
-
-      // 6. حذف الأوردر نفسه
-      await tx.order.delete({
-        where: { id: order.id }
-      })
-    }, {
-      maxWait: 15000,
-      timeout: 30000
-    })
+    )
 
     revalidatePath('/')
     revalidatePath('/orders/list')
@@ -659,6 +665,7 @@ export async function deleteOrder(orderId: string) {
     revalidatePath('/admin/reports/bazaar')
     revalidatePath('/admin/reports/financial')
     revalidatePath('/admin/journal-entries')
+    revalidatePath('/admin/chart-of-accounts')
     revalidatePath('/today-summary')
 
     return { success: true }

@@ -37,7 +37,7 @@ export default function AdminDashboard() {
   }, [])
 
   // =========================================================================
-  // الهيكل الشامل للأقسام الـ 7 الرئيسية مع "إدارة المخازن" الجديدة
+  // الهيكل الشامل للأقسام الـ 7 الرئيسية مع شجرة الحسابات (ERP)
   // =========================================================================
   const categories: MainCategory[] = [
     // 1. الموردون
@@ -90,7 +90,7 @@ export default function AdminDashboard() {
       ]
     },
 
-    // 4. إدارة المخازن (الجديدة)
+    // 4. إدارة المخازن
     {
       id: 'warehouses',
       title: 'إدارة المخازن',
@@ -143,8 +143,9 @@ export default function AdminDashboard() {
       icon: '📈',
       borderColor: 'border-teal-400',
       glowColor: 'hover:shadow-[0_0_25px_rgba(45,212,191,0.25)]',
-      description: 'القوائم المالية والمركز المالي والدائنون والأصول والقيود',
+      description: 'شجرة الحسابات والقوائم المالية والدائنون والأصول والقيود',
       items: [
+        { id: 'acc-coa', title: 'شجرة الحسابات (ERP)', icon: '🌳', borderColor: 'border-teal-400', glowColor: 'hover:shadow-[0_0_20px_rgba(45,212,191,0.25)]', href: '/admin/chart-of-accounts' },
         { id: 'acc-journal', title: 'قيود اليومية العامة', icon: '⚖️', borderColor: 'border-amber-400', glowColor: 'hover:shadow-[0_0_20px_rgba(251,191,36,0.25)]', href: '/admin/journal-entries' },
         { id: 'acc-financial', title: 'القوائم المالية والأرباح (P&L)', icon: '📊', borderColor: 'border-emerald-400', glowColor: 'hover:shadow-[0_0_20px_rgba(52,211,153,0.25)]', href: '/admin/reports/financial' },
         { id: 'acc-debtors', title: 'الدائنون والمدينون (قروض)', icon: '🤝', borderColor: 'border-indigo-400', glowColor: 'hover:shadow-[0_0_20px_rgba(129,140,248,0.25)]', href: '/admin/debtors-creditors' },

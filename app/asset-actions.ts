@@ -4,6 +4,7 @@ import { prisma } from '@/lib/prisma'
 import { getServerSession } from 'next-auth'
 import { authOptions } from '@/auth'
 import { revalidatePath } from 'next/cache'
+import { postFixedAssetToLedger, removeAutoEntriesByReferences } from '@/lib/accounting-engine'
 
 async function checkAccountingAuth() {
   const session = await getServerSession(authOptions)
@@ -12,7 +13,7 @@ async function checkAccountingAuth() {
   }
 
   const user = await prisma.user.findUnique({
-    where: { id: session.user.image as string }
+    where: { id: session.user.image as string },
   })
 
   if (!user || !['ADMIN', 'OWNER', 'ACCOUNTANT'].includes(user.role)) {
@@ -22,7 +23,6 @@ async function checkAccountingAuth() {
   return user
 }
 
-// 1. جلب قائمة الأصول الثابتة مع إجماليات القيمة الرأسمالية
 export async function getFixedAssets() {
   try {
     await checkAccountingAuth()
@@ -33,9 +33,9 @@ export async function getFixedAssets() {
         bankAccount: { select: { id: true, bankName: true } },
         creditorAccount: { select: { id: true, name: true } },
         vendor: { select: { id: true, name: true } },
-        user: { select: { id: true, name: true } }
+        user: { select: { id: true, name: true } },
       },
-      orderBy: { purchaseDate: 'desc' }
+      orderBy: { purchaseDate: 'desc' },
     })
 
     const totalAssetsValue = assets.reduce((sum, a) => sum + (Number(a.currentValue) || 0), 0)
@@ -47,15 +47,14 @@ export async function getFixedAssets() {
       summary: {
         count: assets.length,
         totalAssetsValue,
-        totalPurchaseCost
-      }
+        totalPurchaseCost,
+      },
     }
   } catch (error: any) {
     return { success: false, error: error.message }
   }
 }
 
-// 2. شراء وتسجيل أصل ثابت جديد
 export async function createFixedAsset(data: {
   name: string
   assetCode?: string
@@ -96,11 +95,15 @@ export async function createFixedAsset(data: {
           bankAccountId: data.paymentMethod === 'BANK' ? data.paymentTargetId : null,
           creditorAccountId: data.paymentMethod === 'DEBTOR_CREDIT' ? data.paymentTargetId : null,
           vendorId: data.paymentMethod === 'VENDOR_CREDIT' ? data.paymentTargetId : null,
-          userId: user.id
-        }
+          userId: user.id,
+        },
       })
 
+      let targetName = ''
+
       if (data.paymentMethod === 'CASH_SAFE') {
+        const s = await tx.safe.findUnique({ where: { id: data.paymentTargetId }, select: { name: true } })
+        targetName = s?.name || ''
         await tx.payment.create({
           data: {
             type: 'OUT',
@@ -109,28 +112,32 @@ export async function createFixedAsset(data: {
             safeId: data.paymentTargetId,
             userId: user.id,
             description: `شراء أصل ثابت رأسمالي: ${data.name.trim()} (كود: ${code})`,
-            createdAt: pDate
-          }
+            createdAt: pDate,
+          },
         })
       } else if (data.paymentMethod === 'BANK') {
-        await tx.bankAccount.update({
+        const b = await tx.bankAccount.update({
           where: { id: data.paymentTargetId },
-          data: { balance: { decrement: cost } }
+          data: { balance: { decrement: cost } },
+          select: { bankName: true },
         })
+        targetName = b?.bankName || ''
         await tx.bankTransaction.create({
           data: {
             bankAccountId: data.paymentTargetId,
             type: 'WITHDRAWAL',
             amount: cost,
             description: `شراء أصل ثابت: ${data.name.trim()}`,
-            transactionDate: pDate
-          }
+            transactionDate: pDate,
+          },
         })
       } else if (data.paymentMethod === 'DEBTOR_CREDIT') {
-        await tx.otherAccount.update({
+        const oa = await tx.otherAccount.update({
           where: { id: data.paymentTargetId },
-          data: { balance: { increment: cost } }
+          data: { balance: { increment: cost } },
+          select: { name: true },
         })
+        targetName = oa?.name || ''
         await tx.accountTransaction.create({
           data: {
             accountId: data.paymentTargetId,
@@ -138,10 +145,12 @@ export async function createFixedAsset(data: {
             amount: cost,
             description: `تمويل شراء أصل ثابت: ${data.name.trim()} (كود: ${code})`,
             userId: user.id,
-            transactionDate: pDate
-          }
+            transactionDate: pDate,
+          },
         })
       } else if (data.paymentMethod === 'VENDOR_CREDIT') {
+        const v = await tx.vendor.findUnique({ where: { id: data.paymentTargetId }, select: { name: true } })
+        targetName = v?.name || ''
         await tx.vendorTransaction.create({
           data: {
             vendorId: data.paymentTargetId,
@@ -150,10 +159,24 @@ export async function createFixedAsset(data: {
             reference: code,
             description: `شراء أصل ثابت بالآجل: ${data.name.trim()}`,
             userId: user.id,
-            createdAt: pDate
-          }
+            createdAt: pDate,
+          },
         })
       }
+
+      // ترحيل القيد المحاسبي للأصل الثابت في دفتر الأستاذ العام
+      await postFixedAssetToLedger(tx, {
+        assetId: newAsset.id,
+        assetCode: code,
+        assetName: data.name.trim(),
+        category: data.category,
+        cost,
+        paymentMethod: data.paymentMethod,
+        paymentTargetId: data.paymentTargetId,
+        paymentTargetName: targetName,
+        date: pDate,
+        userId: user.id,
+      })
 
       return newAsset
     })
@@ -161,15 +184,21 @@ export async function createFixedAsset(data: {
     revalidatePath('/admin/assets')
     revalidatePath('/admin/cash-management')
     revalidatePath('/admin/reports')
+    revalidatePath('/admin/reports/financial')
+    revalidatePath('/admin/journal-entries')
+    revalidatePath('/admin/chart-of-accounts')
 
-    return { success: true, asset, message: `تم تسجيل وشراء الأصل الثابت (${data.name}) بقيمة ${cost.toLocaleString()} ج.م بنجاح` }
+    return {
+      success: true,
+      asset,
+      message: `تم تسجيل وشراء الأصل الثابت (${data.name}) بقيمة ${cost.toLocaleString()} ج.م وترحيله في شجرة الحسابات بنجاح`,
+    }
   } catch (error: any) {
     console.error('Error creating fixed asset:', error)
     return { success: false, error: error.message || 'فشل تسجيل الأصل' }
   }
 }
 
-// 3. تعديل حالة الأصل
 export async function updateAssetStatus(assetId: string, status: string, notes?: string) {
   try {
     await checkAccountingAuth()
@@ -177,8 +206,8 @@ export async function updateAssetStatus(assetId: string, status: string, notes?:
       where: { id: assetId },
       data: {
         status,
-        ...(notes && { notes })
-      }
+        ...(notes && { notes }),
+      },
     })
     revalidatePath('/admin/assets')
     return { success: true, message: 'تم تحديث حالة الأصل' }
@@ -187,13 +216,12 @@ export async function updateAssetStatus(assetId: string, status: string, notes?:
   }
 }
 
-// 4. حذف أصل ثابت وعكس أثر سداده المالي
 export async function deleteFixedAsset(assetId: string) {
   try {
     await checkAccountingAuth()
 
     const asset = await prisma.fixedAsset.findUnique({
-      where: { id: assetId }
+      where: { id: assetId },
     })
 
     if (!asset) {
@@ -201,36 +229,37 @@ export async function deleteFixedAsset(assetId: string) {
     }
 
     await prisma.$transaction(async (tx) => {
-      // 1. حذف حركات السداد المالي المرتبطة بكود الأصل وعكس أثرها
       if (asset.paymentMethod === 'CASH_SAFE') {
         await tx.payment.deleteMany({
-          where: { description: { contains: asset.assetCode } }
+          where: { description: { contains: asset.assetCode } },
         })
       } else if (asset.paymentMethod === 'BANK' && asset.bankAccountId) {
         await tx.bankAccount.update({
           where: { id: asset.bankAccountId },
-          data: { balance: { increment: asset.purchaseCost } }
+          data: { balance: { increment: asset.purchaseCost } },
         })
         await tx.bankTransaction.deleteMany({
-          where: { description: { contains: asset.name } }
+          where: { description: { contains: asset.name } },
         })
       } else if (asset.paymentMethod === 'DEBTOR_CREDIT' && asset.creditorAccountId) {
         await tx.otherAccount.update({
           where: { id: asset.creditorAccountId },
-          data: { balance: { decrement: asset.purchaseCost } }
+          data: { balance: { decrement: asset.purchaseCost } },
         })
         await tx.accountTransaction.deleteMany({
-          where: { description: { contains: asset.assetCode } }
+          where: { description: { contains: asset.assetCode } },
         })
       } else if (asset.paymentMethod === 'VENDOR_CREDIT' && asset.vendorId) {
         await tx.vendorTransaction.deleteMany({
-          where: { reference: asset.assetCode }
+          where: { reference: asset.assetCode },
         })
       }
 
-      // 2. حذف سجل الأصل نفسه
+      // حذف قيد الأصل وعكس أثره على شجرة الحسابات
+      await removeAutoEntriesByReferences(tx, [`AST-${asset.assetCode}`])
+
       await tx.fixedAsset.delete({
-        where: { id: asset.id }
+        where: { id: asset.id },
       })
     })
 
@@ -238,8 +267,10 @@ export async function deleteFixedAsset(assetId: string) {
     revalidatePath('/admin/cash-management')
     revalidatePath('/admin/reports')
     revalidatePath('/admin/reports/financial')
+    revalidatePath('/admin/journal-entries')
+    revalidatePath('/admin/chart-of-accounts')
 
-    return { success: true, message: `تم حذف الأصل (${asset.name}) وعكس أثر سداده المالي بنجاح` }
+    return { success: true, message: `تم حذف الأصل (${asset.name}) وعكس أثر سداده وقيده المحاسبي بنجاح` }
   } catch (error: any) {
     console.error('Error deleting fixed asset:', error)
     return { success: false, error: error.message || 'فشل حذف الأصل' }

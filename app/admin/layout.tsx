@@ -64,6 +64,11 @@ export default async function AdminLayout({ children }: { children: React.ReactN
             <Link href="/admin" className="px-3 py-2 rounded-xl hover:bg-slate-700 hover:text-yellow-400 transition-colors flex items-center gap-2">
               <HomeIcon className="w-5 h-5" /> <span className="hidden lg:inline">الرئيسية</span>
             </Link>
+
+            {/* شجرة الحسابات ERP */}
+            <Link href="/admin/chart-of-accounts" className="px-3 py-2 rounded-xl bg-teal-600/30 text-teal-300 hover:bg-teal-600 hover:text-white transition-colors flex items-center gap-2 border border-teal-500/40">
+              <span>🌳</span> <span className="hidden lg:inline">شجرة الحسابات</span>
+            </Link>
             
             {/* قيود اليومية */}
             <Link href="/admin/journal-entries" className="px-3 py-2 rounded-xl bg-amber-600/30 text-amber-300 hover:bg-amber-600 hover:text-white transition-colors flex items-center gap-2 border border-amber-500/40">
@@ -75,7 +80,7 @@ export default async function AdminLayout({ children }: { children: React.ReactN
               <ChartPieIcon className="w-5 h-5" /> <span className="hidden lg:inline">القوائم المالية</span>
             </Link>
 
-            {/* إدارة المخازن (الزر الجديد المضاف) */}
+            {/* إدارة المخازن */}
             <Link href="/admin/warehouses" className="px-3 py-2 rounded-xl bg-cyan-600/30 text-cyan-300 hover:bg-cyan-600 hover:text-white transition-colors flex items-center gap-2 border border-cyan-500/40">
               <BuildingOfficeIcon className="w-5 h-5" /> <span className="hidden lg:inline">المخازن</span>
             </Link>

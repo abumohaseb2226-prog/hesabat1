@@ -1,9 +1,11 @@
+
 'use server'
 
 import { prisma } from '@/lib/prisma'
 import { getServerSession } from 'next-auth'
 import { authOptions } from '@/auth'
 import { revalidatePath } from 'next/cache'
+import { applyChartAccountDelta, validateOpenFiscalPeriod } from '@/lib/accounting-engine'
 
 async function checkAccountingAuth() {
   const session = await getServerSession(authOptions)
@@ -12,7 +14,7 @@ async function checkAccountingAuth() {
   }
 
   const user = await prisma.user.findUnique({
-    where: { id: session.user.image as string }
+    where: { id: session.user.image as string },
   })
 
   if (!user || !['ADMIN', 'OWNER', 'ACCOUNTANT'].includes(user.role)) {
@@ -22,20 +24,37 @@ async function checkAccountingAuth() {
   return user
 }
 
-// 1. جلب الحسابات والأطراف بما فيها حسابات شجرة الحسابات الفرعية
 export async function getJournalPrerequisites() {
   try {
     await checkAccountingAuth()
 
-    const [customers, vendors, safes, banks, employees, otherAccounts, chartAccounts] = await Promise.all([
-      prisma.customer.findMany({ select: { id: true, name: true, code: true, phone: true }, take: 1000 }),
-      prisma.vendor.findMany({ select: { id: true, name: true, code: true, phone: true }, take: 500 }),
-      prisma.safe.findMany({ select: { id: true, name: true } }),
-      prisma.bankAccount.findMany({ select: { id: true, bankName: true, accountNumber: true } }),
-      prisma.employee.findMany({ select: { id: true, name: true } }),
-      prisma.otherAccount.findMany({ select: { id: true, name: true, code: true, type: true } }),
-      (prisma as any).chartAccount.findMany({ select: { id: true, name: true, code: true, type: true, category: true }, orderBy: { code: 'asc' } })
-    ])
+    const [customers, vendors, safes, banks, employees, otherAccounts, chartAccounts, costCenters] =
+      await Promise.all([
+        prisma.customer.findMany({ select: { id: true, name: true, code: true, phone: true }, take: 1500 }),
+        prisma.vendor.findMany({ select: { id: true, name: true, code: true, phone: true }, take: 500 }),
+        prisma.safe.findMany({ select: { id: true, name: true, chartAccountId: true } }),
+        prisma.bankAccount.findMany({ select: { id: true, bankName: true, accountNumber: true, chartAccountId: true } }),
+        prisma.employee.findMany({ select: { id: true, name: true } }),
+        prisma.otherAccount.findMany({ select: { id: true, name: true, code: true, type: true } }),
+        prisma.chartAccount.findMany({
+          where: { isGroup: false, isActive: true },
+          select: {
+            id: true,
+            code: true,
+            name: true,
+            type: true,
+            category: true,
+            subLedgerType: true,
+            parentCode: true,
+          },
+          orderBy: { code: 'asc' },
+        }),
+        prisma.costCenter.findMany({
+          where: { isActive: true },
+          select: { id: true, code: true, name: true },
+          orderBy: { code: 'asc' },
+        }),
+      ])
 
     return {
       success: true,
@@ -46,8 +65,9 @@ export async function getJournalPrerequisites() {
         banks: JSON.parse(JSON.stringify(banks)),
         employees: JSON.parse(JSON.stringify(employees)),
         otherAccounts: JSON.parse(JSON.stringify(otherAccounts)),
-        chartAccounts: JSON.parse(JSON.stringify(chartAccounts || []))
-      }
+        chartAccounts: JSON.parse(JSON.stringify(chartAccounts)),
+        costCenters: JSON.parse(JSON.stringify(costCenters)),
+      },
     }
   } catch (error: any) {
     console.error('Error fetching journal prerequisites:', error)
@@ -56,19 +76,139 @@ export async function getJournalPrerequisites() {
 }
 
 export interface JournalLineInput {
-  accountType: 'CUSTOMER' | 'VENDOR' | 'SAFE' | 'BANK' | 'EMPLOYEE' | 'OTHER_ACCOUNT' | 'EXPENSE' | 'REVENUE' | 'CHART_ACCOUNT'
+  chartAccountId: string
+  chartAccountCode?: string
+  accountType: 'CUSTOMER' | 'VENDOR' | 'SAFE' | 'BANK' | 'EMPLOYEE' | 'OTHER_ACCOUNT' | 'CHART_ACCOUNT'
   accountId?: string
   accountName: string
+  costCenterId?: string
   debit: number
   credit: number
+  currency?: string
+  exchangeRate?: number
   notes?: string
 }
 
-// 2. ترحيل وحفظ قيد اليومية وتحديث دفاتر الأستاذ والحسابات الفرعية
+const round2 = (n: number) => Math.round((Number(n) || 0) * 100) / 100
+
+/**
+ * تطبيق الأثر المالي على الشجرة والأستاذ المساعد لسطور قيد يدوي عند الترحيل
+ */
+async function applyManualLinesEffect(
+  tx: any,
+  entryNo: number,
+  entryDate: Date,
+  entryDesc: string,
+  userId: string,
+  lines: Array<{
+    chartAccountId: string | null
+    accountType: string
+    accountId: string | null
+    debit: number
+    credit: number
+    currency: string
+    notes: string | null
+  }>
+) {
+  for (const line of lines) {
+    const lineDebit = Number(line.debit) || 0
+    const lineCredit = Number(line.credit) || 0
+    const lineAmount = lineDebit > 0 ? lineDebit : lineCredit
+    if (lineAmount <= 0) continue
+
+    const lineDesc = line.notes?.trim() || entryDesc
+
+    if (line.chartAccountId) {
+      await applyChartAccountDelta(tx, line.chartAccountId, lineDebit, lineCredit, false)
+    }
+
+    if (line.accountType === 'SAFE' && line.accountId) {
+      await tx.payment.create({
+        data: {
+          type: lineDebit > 0 ? 'IN' : 'OUT',
+          amount: lineAmount,
+          currency: line.currency || 'EGP',
+          safeId: line.accountId,
+          description: `قيد #${entryNo}: ${lineDesc}`,
+          userId,
+          createdAt: entryDate,
+        },
+      })
+    } else if (line.accountType === 'BANK' && line.accountId) {
+      const isDeposit = lineDebit > 0
+      await tx.bankAccount.update({
+        where: { id: line.accountId },
+        data: { balance: { increment: isDeposit ? lineAmount : -lineAmount } },
+      })
+      await tx.bankTransaction.create({
+        data: {
+          bankAccountId: line.accountId,
+          type: isDeposit ? 'DEPOSIT' : 'WITHDRAWAL',
+          amount: lineAmount,
+          reference: `قيد #${entryNo}`,
+          description: `قيد يومية: ${lineDesc}`,
+          transactionDate: entryDate,
+        },
+      })
+    } else if (line.accountType === 'CUSTOMER' && line.accountId) {
+      await tx.payment.create({
+        data: {
+          type: lineDebit > 0 ? 'OUT' : 'IN',
+          amount: lineAmount,
+          currency: line.currency || 'EGP',
+          customerId: line.accountId,
+          description: `قيد #${entryNo}: ${lineDesc}`,
+          userId,
+          createdAt: entryDate,
+        },
+      })
+    } else if (line.accountType === 'VENDOR' && line.accountId) {
+      await tx.vendorTransaction.create({
+        data: {
+          vendorId: line.accountId,
+          type: lineCredit > 0 ? 'PURCHASE' : 'PAYMENT',
+          amount: lineAmount,
+          reference: `قيد #${entryNo}`,
+          description: `قيد يومية: ${lineDesc}`,
+          userId,
+          createdAt: entryDate,
+        },
+      })
+    } else if (line.accountType === 'EMPLOYEE' && line.accountId) {
+      await tx.employeeTransaction.create({
+        data: {
+          employeeId: line.accountId,
+          amount: lineDebit > 0 ? -lineAmount : lineAmount,
+          description: `قيد #${entryNo}: ${lineDesc}`,
+          createdById: userId,
+          transactionDate: entryDate,
+        },
+      })
+    } else if (line.accountType === 'OTHER_ACCOUNT' && line.accountId) {
+      const isCredit = lineCredit > 0
+      await tx.otherAccount.update({
+        where: { id: line.accountId },
+        data: { balance: { increment: isCredit ? lineAmount : -lineAmount } },
+      })
+      await tx.accountTransaction.create({
+        data: {
+          accountId: line.accountId,
+          type: isCredit ? 'LOAN_IN' : 'LOAN_OUT',
+          amount: lineAmount,
+          description: `قيد #${entryNo}: ${lineDesc}`,
+          userId,
+          transactionDate: entryDate,
+        },
+      })
+    }
+  }
+}
+
 export async function postJournalEntry(payload: {
   date: string
   description: string
   reference?: string
+  status?: 'DRAFT' | 'POSTED'
   lines: JournalLineInput[]
 }) {
   try {
@@ -82,13 +222,39 @@ export async function postJournalEntry(payload: {
       return { success: false, error: 'يجب أن يتكون القيد من طرفين على الأقل (مدين ودائن)' }
     }
 
-    const totalDebit = payload.lines.reduce((s, l) => s + (Number(l.debit) || 0), 0)
-    const totalCredit = payload.lines.reduce((s, l) => s + (Number(l.credit) || 0), 0)
+    const preparedLines = payload.lines.map((l) => {
+      const rate = l.exchangeRate && l.exchangeRate > 0 ? l.exchangeRate : 1
+      const fDebit = round2(l.debit)
+      const fCredit = round2(l.credit)
+      return {
+        chartAccountId: l.chartAccountId || null,
+        costCenterId: l.costCenterId || null,
+        accountType: l.accountType,
+        accountId: l.accountId || null,
+        accountName: l.accountName,
+        debit: round2(fDebit * rate),
+        credit: round2(fCredit * rate),
+        currency: l.currency || 'EGP',
+        exchangeRate: rate,
+        foreignDebit: fDebit,
+        foreignCredit: fCredit,
+        notes: l.notes?.trim() || null,
+      }
+    })
+
+    for (let i = 0; i < preparedLines.length; i++) {
+      if (!preparedLines[i].chartAccountId) {
+        return { success: false, error: `يرجى اختيار الحساب من شجرة الحسابات في السطر رقم (${i + 1})` }
+      }
+    }
+
+    const totalDebit = round2(preparedLines.reduce((s, l) => s + l.debit, 0))
+    const totalCredit = round2(preparedLines.reduce((s, l) => s + l.credit, 0))
 
     if (Math.abs(totalDebit - totalCredit) > 0.01) {
       return {
         success: false,
-        error: `القيد غير متزن محاسبياً! إجمالي المدين (${totalDebit.toFixed(2)}) لا يتساوى مع إجمالي الدائن (${totalCredit.toFixed(2)})`
+        error: `القيد غير متزن محاسبياً! إجمالي المدين (${totalDebit.toFixed(2)}) لا يتساوى مع إجمالي الدائن (${totalCredit.toFixed(2)})`,
       }
     }
 
@@ -97,181 +263,192 @@ export async function postJournalEntry(payload: {
     }
 
     const entryDate = payload.date ? new Date(payload.date + 'T12:00:00') : new Date()
+    const targetStatus = payload.status || 'POSTED'
 
     await prisma.$transaction(async (tx) => {
-      // 1. إنشاء القيد الرئيسي مع بنوده
-      const newEntry = await (tx as any).journalEntry.create({
+      const fiscalPeriodId = await validateOpenFiscalPeriod(tx, entryDate)
+
+      const newEntry = await tx.journalEntry.create({
         data: {
           date: entryDate,
           description: payload.description.trim(),
           reference: payload.reference?.trim() || null,
           totalAmount: totalDebit,
+          status: targetStatus,
+          sourceType: 'MANUAL',
+          fiscalPeriodId,
           userId: user.id,
           lines: {
-            create: payload.lines.map(line => ({
-              accountType: line.accountType,
-              accountId: line.accountId || null,
-              accountName: line.accountName,
-              debit: Number(line.debit) || 0,
-              credit: Number(line.credit) || 0,
-              notes: line.notes?.trim() || null
-            }))
-          }
-        }
+            create: preparedLines,
+          },
+        },
       })
 
-      // 2. ترحيل الأثر المالي على الدفاتر
-      for (const line of payload.lines) {
-        const lineDebit = Number(line.debit) || 0
-        const lineCredit = Number(line.credit) || 0
-        const lineAmount = lineDebit > 0 ? lineDebit : lineCredit
-        if (lineAmount <= 0) continue
-
-        const lineDesc = line.notes?.trim() || payload.description.trim()
-
-        // حساب فرعي في شجرة الحسابات
-        if (line.accountType === 'CHART_ACCOUNT' && line.accountId) {
-          const chartAcc = await (tx as any).chartAccount.findUnique({ where: { id: line.accountId } })
-          if (chartAcc) {
-            const isDebitAcc = chartAcc.type === 'DEBIT'
-            const balChange = isDebitAcc ? (lineDebit - lineCredit) : (lineCredit - lineDebit)
-            await (tx as any).chartAccount.update({
-              where: { id: line.accountId },
-              data: { balance: { increment: balChange } }
-            })
-          }
-        }
-
-        // الخزينة
-        if (line.accountType === 'SAFE' && line.accountId) {
-          await tx.payment.create({
-            data: {
-              type: lineDebit > 0 ? 'IN' : 'OUT',
-              amount: lineAmount,
-              currency: 'EGP',
-              safeId: line.accountId,
-              description: `قيد #${newEntry.entryNo}: ${lineDesc}`,
-              userId: user.id,
-              createdAt: entryDate
-            }
-          })
-        }
-
-        // البنك
-        if (line.accountType === 'BANK' && line.accountId) {
-          const isDeposit = lineDebit > 0
-          await tx.bankAccount.update({
-            where: { id: line.accountId },
-            data: { balance: { increment: isDeposit ? lineAmount : -lineAmount } }
-          })
-          await tx.bankTransaction.create({
-            data: {
-              bankAccountId: line.accountId,
-              type: isDeposit ? 'DEPOSIT' : 'WITHDRAWAL',
-              amount: lineAmount,
-              reference: `قيد #${newEntry.entryNo}`,
-              description: `قيد يومية: ${lineDesc}`,
-              transactionDate: entryDate
-            }
-          })
-        }
-
-        // العميل
-        if (line.accountType === 'CUSTOMER' && line.accountId) {
-          await tx.payment.create({
-            data: {
-              type: lineDebit > 0 ? 'OUT' : 'IN',
-              amount: lineAmount,
-              currency: 'EGP',
-              customerId: line.accountId,
-              description: `قيد #${newEntry.entryNo}: ${lineDesc}`,
-              userId: user.id,
-              createdAt: entryDate
-            }
-          })
-        }
-
-        // المورد
-        if (line.accountType === 'VENDOR' && line.accountId) {
-          await tx.vendorTransaction.create({
-            data: {
-              vendorId: line.accountId,
-              type: lineCredit > 0 ? 'PURCHASE' : 'PAYMENT',
-              amount: lineAmount,
-              reference: `قيد #${newEntry.entryNo}`,
-              description: `قيد يومية: ${lineDesc}`,
-              userId: user.id,
-              createdAt: entryDate
-            }
-          })
-        }
-
-        // الموظف
-        if (line.accountType === 'EMPLOYEE' && line.accountId) {
-          await tx.employeeTransaction.create({
-            data: {
-              employeeId: line.accountId,
-              amount: lineDebit > 0 ? -lineAmount : lineAmount,
-              description: `قيد #${newEntry.entryNo}: ${lineDesc}`,
-              createdById: user.id,
-              transactionDate: entryDate
-            }
-          })
-        }
-
-        // الدائنون والمدينون
-        if (line.accountType === 'OTHER_ACCOUNT' && line.accountId) {
-          const isCredit = lineCredit > 0
-          await tx.otherAccount.update({
-            where: { id: line.accountId },
-            data: { balance: { increment: isCredit ? lineAmount : -lineAmount } }
-          })
-          await tx.accountTransaction.create({
-            data: {
-              accountId: line.accountId,
-              type: isCredit ? 'LOAN_IN' : 'LOAN_OUT',
-              amount: lineAmount,
-              description: `قيد #${newEntry.entryNo}: ${lineDesc}`,
-              userId: user.id,
-              transactionDate: entryDate
-            }
-          })
-        }
+      if (targetStatus === 'POSTED') {
+        await applyManualLinesEffect(tx, newEntry.entryNo, entryDate, payload.description.trim(), user.id, preparedLines)
       }
     })
 
     revalidatePath('/admin/journal-entries')
+    revalidatePath('/admin/chart-of-accounts')
     revalidatePath('/admin/cash-management')
     revalidatePath('/admin/reports')
     revalidatePath('/admin/reports/financial')
 
-    return { success: true, message: `تم ترحيل قيد اليومية بنجاح بإجمالي ${totalDebit.toLocaleString()} ج.م` }
+    return {
+      success: true,
+      message:
+        targetStatus === 'DRAFT'
+          ? `تم حفظ مسودة القيد بنجاح بإجمالي ${totalDebit.toLocaleString()} ج.م (لم يُرحّل بعد)`
+          : `تم ترحيل قيد اليومية بنجاح بإجمالي ${totalDebit.toLocaleString()} ج.م`,
+    }
   } catch (error: any) {
     console.error('Error posting journal entry:', error)
     return { success: false, error: error.message || 'فشل حفظ وترحيل قيد اليومية' }
   }
 }
 
-// 3. جلب سجل القيود المرحلة
-export async function getJournalEntries(limit = 100) {
+export async function postDraftJournalEntry(entryId: string) {
+  try {
+    const user = await checkAccountingAuth()
+
+    const entry = await prisma.journalEntry.findUnique({
+      where: { id: entryId },
+      include: { lines: true },
+    })
+
+    if (!entry) return { success: false, error: 'القيد غير موجود' }
+    if (entry.status !== 'DRAFT') return { success: false, error: 'هذا القيد ليس في حالة مسودة' }
+
+    await prisma.$transaction(async (tx) => {
+      const fiscalPeriodId = await validateOpenFiscalPeriod(tx, entry.date)
+
+      await tx.journalEntry.update({
+        where: { id: entry.id },
+        data: { status: 'POSTED', fiscalPeriodId },
+      })
+
+      await applyManualLinesEffect(tx, entry.entryNo, entry.date, entry.description, user.id, entry.lines)
+    })
+
+    revalidatePath('/admin/journal-entries')
+    revalidatePath('/admin/chart-of-accounts')
+    revalidatePath('/admin/cash-management')
+    revalidatePath('/admin/reports/financial')
+
+    return { success: true, message: `تم ترحيل القيد رقم #${entry.entryNo} بنجاح` }
+  } catch (error: any) {
+    return { success: false, error: error.message || 'فشل ترحيل المسودة' }
+  }
+}
+
+export async function reverseManualJournalEntry(entryId: string) {
+  try {
+    const user = await checkAccountingAuth()
+
+    const entry = await prisma.journalEntry.findUnique({
+      where: { id: entryId },
+      include: { lines: true },
+    })
+
+    if (!entry) return { success: false, error: 'القيد غير موجود' }
+    if (entry.status !== 'POSTED') return { success: false, error: 'يمكن عكس القيود المرحلة فقط' }
+    if (entry.sourceType !== 'MANUAL') {
+      return {
+        success: false,
+        error: 'هذا قيد آلي مرتبط بعملية/فاتورة أصلية؛ يرجى تعديله أو إلغاؤه من شاشته الأصلية لضمان تطابق المخزون والأرصدة',
+      }
+    }
+
+    await prisma.$transaction(async (tx) => {
+      const today = new Date()
+      const fiscalPeriodId = await validateOpenFiscalPeriod(tx, today)
+
+      const reversedLines = entry.lines.map((l) => ({
+        chartAccountId: l.chartAccountId,
+        costCenterId: l.costCenterId,
+        accountType: l.accountType,
+        accountId: l.accountId,
+        accountName: l.accountName,
+        debit: l.credit,
+        credit: l.debit,
+        currency: l.currency,
+        exchangeRate: l.exchangeRate,
+        foreignDebit: l.foreignCredit,
+        foreignCredit: l.foreignDebit,
+        notes: `عكس قيد #${entry.entryNo}`,
+      }))
+
+      const reverseEntry = await tx.journalEntry.create({
+        data: {
+          date: today,
+          description: `قيد عكسي لإلغاء القيد رقم #${entry.entryNo} (${entry.description})`,
+          reference: `REV-${entry.entryNo}`,
+          totalAmount: entry.totalAmount,
+          status: 'POSTED',
+          sourceType: 'MANUAL',
+          fiscalPeriodId,
+          userId: user.id,
+          lines: {
+            create: reversedLines,
+          },
+        },
+      })
+
+      await tx.journalEntry.update({
+        where: { id: entry.id },
+        data: { status: 'REVERSED', reversedById: reverseEntry.id },
+      })
+
+      await applyManualLinesEffect(
+        tx,
+        reverseEntry.entryNo,
+        today,
+        reverseEntry.description,
+        user.id,
+        reversedLines
+      )
+    })
+
+    revalidatePath('/admin/journal-entries')
+    revalidatePath('/admin/chart-of-accounts')
+    revalidatePath('/admin/cash-management')
+    revalidatePath('/admin/reports/financial')
+
+    return { success: true, message: `تم إنشاء قيد عكسي لإلغاء القيد #${entry.entryNo} بنجاح` }
+  } catch (error: any) {
+    return { success: false, error: error.message || 'فشل عكس القيد' }
+  }
+}
+
+export async function getJournalEntries(limit = 150) {
   try {
     await checkAccountingAuth()
 
-    const entries = await (prisma as any).journalEntry.findMany({
+    const entries = await prisma.journalEntry.findMany({
       take: limit,
       orderBy: { entryNo: 'desc' },
       include: {
         user: { select: { name: true } },
-        lines: true
-      }
+        lines: {
+          include: {
+            chartAccount: { select: { code: true, name: true } },
+            costCenter: { select: { code: true, name: true } },
+          },
+        },
+      },
     })
 
     return {
       success: true,
-      entries: entries.map((e: any) => ({
-        ...e,
-        userName: e.user?.name || 'المحاسب'
-      }))
+      entries: JSON.parse(
+        JSON.stringify(
+          entries.map((e) => ({
+            ...e,
+            userName: e.user?.name || 'المحاسب',
+          }))
+        )
+      ),
     }
   } catch (error: any) {
     console.error('Error fetching journal entries:', error)
@@ -279,91 +456,37 @@ export async function getJournalEntries(limit = 100) {
   }
 }
 
-// 4. حذف قيد اليومية وعكس أثره المحاسبي بالكامل
 export async function deleteJournalEntry(entryId: string) {
   try {
     await checkAccountingAuth()
 
-    const entry = await (prisma as any).journalEntry.findUnique({
+    const entry = await prisma.journalEntry.findUnique({
       where: { id: entryId },
-      include: { lines: true }
+      include: { lines: true },
     })
 
-    if (!entry) {
-      return { success: false, error: 'القيد غير موجود' }
+    if (!entry) return { success: false, error: 'القيد غير موجود' }
+
+    // حماية القيود الآلية الناتجة عن الفواتير والسندات
+    if (entry.sourceType !== 'MANUAL') {
+      return {
+        success: false,
+        error: 'لا يمكن حذف قيد آلي ناتج عن فاتورة أو سند من هنا! يرجى حذفه أو تعديله من شاشته الأصلية.',
+      }
     }
 
-    await prisma.$transaction(async (tx) => {
-      // 1. عكس الأثر على شجرة الحسابات والدفاتر
-      for (const line of entry.lines) {
-        const lineDebit = Number(line.debit) || 0
-        const lineCredit = Number(line.credit) || 0
-
-        if (line.accountType === 'CHART_ACCOUNT' && line.accountId) {
-          const chartAcc = await (tx as any).chartAccount.findUnique({ where: { id: line.accountId } })
-          if (chartAcc) {
-            const isDebitAcc = chartAcc.type === 'DEBIT'
-            const reverseChange = isDebitAcc ? (lineCredit - lineDebit) : (lineDebit - lineCredit)
-            await (tx as any).chartAccount.update({
-              where: { id: line.accountId },
-              data: { balance: { increment: reverseChange } }
-            })
-          }
-        }
-
-        // عكس حركة البنك
-        if (line.accountType === 'BANK' && line.accountId) {
-          const isDeposit = lineDebit > 0
-          const reverseAmount = isDeposit ? -lineDebit : lineCredit
-          await tx.bankAccount.update({
-            where: { id: line.accountId },
-            data: { balance: { increment: reverseAmount } }
-          })
-          await tx.bankTransaction.deleteMany({
-            where: { reference: `قيد #${entry.entryNo}` }
-          })
-        }
-
-        // عكس حركة الدائن والمدين
-        if (line.accountType === 'OTHER_ACCOUNT' && line.accountId) {
-          const isCredit = lineCredit > 0
-          const reverseAmount = isCredit ? -lineCredit : lineDebit
-          await tx.otherAccount.update({
-            where: { id: line.accountId },
-            data: { balance: { increment: reverseAmount } }
-          })
-          await tx.accountTransaction.deleteMany({
-            where: { description: { contains: `قيد #${entry.entryNo}` } }
-          })
-        }
+    if (entry.status === 'POSTED') {
+      return {
+        success: false,
+        error: 'القيد المرحّل لا يُحذف مباشرة التزاماً بمعايير المراجعة؛ استخدم زر "عكس القيد 🔄" لإلغاء أثره بقيد عكسي.',
       }
+    }
 
-      // 2. حذف الحركات النقدية المرتبطة بهذا القيد
-      await tx.payment.deleteMany({
-        where: { description: { contains: `قيد #${entry.entryNo}` } }
-      })
-
-      // 3. حذف حركات الموردين المرتبطة بالقيد
-      await tx.vendorTransaction.deleteMany({
-        where: { reference: `قيد #${entry.entryNo}` }
-      })
-
-      // 4. حذف بنود القيد والقيد نفسه
-      await (tx as any).journalEntryLine.deleteMany({
-        where: { entryId: entry.id }
-      })
-
-      await (tx as any).journalEntry.delete({
-        where: { id: entry.id }
-      })
-    })
+    // حذف المسودة فقط
+    await prisma.journalEntry.delete({ where: { id: entry.id } })
 
     revalidatePath('/admin/journal-entries')
-    revalidatePath('/admin/cash-management')
-    revalidatePath('/admin/reports')
-    revalidatePath('/admin/reports/financial')
-
-    return { success: true, message: `تم حذف القيد رقم #${entry.entryNo} وعكس أثره المحاسبي بنجاح` }
+    return { success: true, message: `تم حذف مسودة القيد رقم #${entry.entryNo} بنجاح` }
   } catch (error: any) {
     console.error('Error deleting journal entry:', error)
     return { success: false, error: error.message || 'فشل حذف القيد' }

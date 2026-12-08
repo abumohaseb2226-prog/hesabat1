@@ -4,7 +4,7 @@ import { prisma } from '@/lib/prisma'
 import { getServerSession } from 'next-auth'
 import { authOptions } from '@/auth'
 import { revalidatePath } from 'next/cache'
-import { postPurchaseInvoiceToLedger } from '@/lib/accounting-engine'
+import { postPurchaseInvoiceToLedger, removeAutoEntriesByReferences } from '@/lib/accounting-engine'
 
 interface PurchaseLineItem {
   modelNo: string
@@ -34,7 +34,7 @@ async function checkAuthorizedUser() {
   }
 
   const user = await prisma.user.findUnique({
-    where: { id: session.user.image as string }
+    where: { id: session.user.image as string },
   })
 
   if (!user || !['ADMIN', 'OWNER', 'ACCOUNTANT'].includes(user.role)) {
@@ -44,7 +44,6 @@ async function checkAuthorizedUser() {
   return user
 }
 
-// دالة مساعدة لجلب أو إنشاء المخزن الرئيسي الافتراضي
 async function getTargetWarehouse(tx: any, preferredWarehouseId?: string) {
   if (preferredWarehouseId) {
     const wh = await tx.warehouse.findUnique({ where: { id: preferredWarehouseId } })
@@ -61,14 +60,13 @@ async function getTargetWarehouse(tx: any, preferredWarehouseId?: string) {
         name: 'المخزن الرئيسي',
         code: 'WH-01',
         location: 'المقر الرئيسي / المصنع',
-        isDefault: true
-      }
+        isDefault: true,
+      },
     })
   }
   return defaultWh
 }
 
-// إنشاء فاتورة مشتريات / مرتجع جديدة وتحديث رصيد المخزن وترحيل القيد المحاسبي تلقائياً
 export async function createPurchaseInvoice(data: PurchaseInvoicePayload) {
   try {
     const user = await checkAuthorizedUser()
@@ -82,7 +80,7 @@ export async function createPurchaseInvoice(data: PurchaseInvoicePayload) {
     }
 
     const vendor = await prisma.vendor.findUnique({
-      where: { id: data.vendorId }
+      where: { id: data.vendorId },
     })
 
     if (!vendor) {
@@ -97,22 +95,24 @@ export async function createPurchaseInvoice(data: PurchaseInvoicePayload) {
     const invoiceDate = data.date ? new Date(data.date) : new Date()
     const invoiceNumber = data.invoiceNo?.trim() || `PUR-${Date.now().toString().slice(-6)}`
 
-    // تنظيف وتجميع البنود
-    const consolidatedItemsMap = new Map<string, {
-      modelNo: string
-      color: string
-      quantity: number
-      cost: number
-      price: number
-      description?: string
-    }>()
+    const consolidatedItemsMap = new Map<
+      string,
+      {
+        modelNo: string
+        color: string
+        quantity: number
+        cost: number
+        price: number
+        description?: string
+      }
+    >()
 
     for (const item of data.items) {
       const model = String(item.modelNo || '').trim()
       const color = String(item.color || '').trim() || 'افتراضي'
       const qty = Number(item.quantity) || 0
       const cost = Number(item.cost) || 0
-      const price = Number(item.price) || (cost * 1.25)
+      const price = Number(item.price) || cost * 1.25
 
       if (!model || qty <= 0) continue
 
@@ -129,7 +129,7 @@ export async function createPurchaseInvoice(data: PurchaseInvoicePayload) {
           quantity: qty,
           cost: cost,
           price: price,
-          description: item.description
+          description: item.description,
         })
       }
     }
@@ -140,7 +140,7 @@ export async function createPurchaseInvoice(data: PurchaseInvoicePayload) {
       return { success: false, error: 'لا توجد بنود صالحة بكميات صحيحة' }
     }
 
-    const totalAmount = finalItems.reduce((sum, item) => sum + (item.quantity * item.cost), 0)
+    const totalAmount = finalItems.reduce((sum, item) => sum + item.quantity * item.cost, 0)
 
     if (totalAmount <= 0) {
       return { success: false, error: 'إجمالي الفاتورة يجب أن يكون أكبر من الصفر' }
@@ -154,11 +154,8 @@ export async function createPurchaseInvoice(data: PurchaseInvoicePayload) {
       async (tx) => {
         const isPurchase = data.invoiceType === 'PURCHASE'
         const transType = isPurchase ? 'PURCHASE' : 'RETURN'
-
-        // جلب المخزن المستهدف (الرئيسي تلقائياً)
         const targetWarehouse = await getTargetWarehouse(tx, data.warehouseId)
 
-        // 1. إنشاء الفاتورة الأساسية
         const purchaseInvoice = await tx.purchaseInvoice.create({
           data: {
             invoiceNo: invoiceNumber,
@@ -169,16 +166,15 @@ export async function createPurchaseInvoice(data: PurchaseInvoicePayload) {
             notes: data.notes || '',
             vendorId: vendor.id,
             safeId: data.paymentStatus === 'CASH' ? data.safeId : null,
-            userId: user.id
-          }
+            userId: user.id,
+          },
         })
 
-        // 2. تحديث المخزون الفعلي ومخزون المستودع (WarehouseStock)
         for (const item of finalItems) {
           let product = await tx.product.findUnique({
             where: {
-              modelNo_color: { modelNo: item.modelNo, color: item.color }
-            }
+              modelNo_color: { modelNo: item.modelNo, color: item.color },
+            },
           })
 
           const stockChange = isPurchase ? item.quantity : -item.quantity
@@ -191,8 +187,8 @@ export async function createPurchaseInvoice(data: PurchaseInvoicePayload) {
                 cost: item.cost > 0 ? item.cost : product.cost,
                 vendor: vendor.name,
                 vendorId: vendor.id,
-                description: item.description || product.description
-              }
+                description: item.description || product.description,
+              },
             })
           } else {
             product = await tx.product.create({
@@ -205,12 +201,11 @@ export async function createPurchaseInvoice(data: PurchaseInvoicePayload) {
                 price: item.price,
                 vendor: vendor.name,
                 vendorId: vendor.id,
-                description: item.description || ''
-              }
+                description: item.description || '',
+              },
             })
           }
 
-          // حفظ البند في بنود الفاتورة
           await tx.purchaseInvoiceItem.create({
             data: {
               invoiceId: purchaseInvoice.id,
@@ -218,30 +213,28 @@ export async function createPurchaseInvoice(data: PurchaseInvoicePayload) {
               quantity: item.quantity,
               cost: item.cost,
               price: item.price,
-              description: item.description || ''
-            }
+              description: item.description || '',
+            },
           })
 
-          // تحديث رصيد الصنف داخل المخزن المستهدف (WarehouseStock)
           await tx.warehouseStock.upsert({
             where: {
               warehouseId_productId: {
                 warehouseId: targetWarehouse.id,
-                productId: product.id
-              }
+                productId: product.id,
+              },
             },
             update: {
-              quantity: { increment: stockChange }
+              quantity: { increment: stockChange },
             },
             create: {
               warehouseId: targetWarehouse.id,
               productId: product.id,
-              quantity: Math.max(0, stockChange)
-            }
+              quantity: Math.max(0, stockChange),
+            },
           })
         }
 
-        // 3. سطر مالي واحد في كشف حساب المورد بإجمالي الفاتورة
         const totalPieces = finalItems.reduce((s, it) => s + it.quantity, 0)
         await tx.vendorTransaction.create({
           data: {
@@ -253,55 +246,41 @@ export async function createPurchaseInvoice(data: PurchaseInvoicePayload) {
               ? `فاتورة مشتريات #${invoiceNumber} (${data.paymentStatus === 'CASH' ? 'نقدي' : 'آجل'}) - إجمالي ${finalItems.length} صنف (${totalPieces} قطعة)`
               : `مرتجع مشتريات للمورد #${invoiceNumber} (${data.paymentStatus === 'CASH' ? 'نقدي' : 'آجل'}) - إجمالي ${finalItems.length} صنف (${totalPieces} قطعة)`,
             userId: user.id,
-            createdAt: invoiceDate
-          }
+            createdAt: invoiceDate,
+          },
         })
 
-        // 4. في حال السداد النقدي
         if (data.paymentStatus === 'CASH' && data.safeId) {
-          if (isPurchase) {
-            await tx.payment.create({
-              data: {
-                type: 'OUT',
-                amount: totalAmount,
-                currency: 'EGP',
-                safeId: data.safeId,
-                vendorId: vendor.id,
-                userId: user.id,
-                description: `سداد نقدي لفاتورة مشتريات #${invoiceNumber} للمورد: ${vendor.name}`,
-                createdAt: invoiceDate
-              }
-            })
-          } else {
-            await tx.payment.create({
-              data: {
-                type: 'IN',
-                amount: totalAmount,
-                currency: 'EGP',
-                safeId: data.safeId,
-                vendorId: vendor.id,
-                userId: user.id,
-                description: `استرداد نقدي لمرتجع مشتريات #${invoiceNumber} من المورد: ${vendor.name}`,
-                createdAt: invoiceDate
-              }
-            })
-          }
-        }
-
-        // 5. الترحيل الآلي المحاسبي إلى دفتر الأستاذ العام
-        if (isPurchase) {
-          await postPurchaseInvoiceToLedger(tx, {
-            invoiceNo: invoiceNumber,
-            vendorId: vendor.id,
-            vendorName: vendor.name,
-            totalAmount,
-            isCash: data.paymentStatus === 'CASH',
-            safeId: data.paymentStatus === 'CASH' ? data.safeId : null,
-            safeName: safeObj?.name,
-            date: invoiceDate,
-            userId: user.id
+          await tx.payment.create({
+            data: {
+              type: isPurchase ? 'OUT' : 'IN',
+              amount: totalAmount,
+              currency: 'EGP',
+              safeId: data.safeId,
+              vendorId: vendor.id,
+              userId: user.id,
+              description: isPurchase
+                ? `سداد نقدي لفاتورة مشتريات #${invoiceNumber} للمورد: ${vendor.name}`
+                : `استرداد نقدي لمرتجع مشتريات #${invoiceNumber} من المورد: ${vendor.name}`,
+              createdAt: invoiceDate,
+            },
           })
         }
+
+        // الترحيل المحاسبي الآلي لفواتير الشراء ومرتجعات المشتريات معاً
+        await postPurchaseInvoiceToLedger(tx, {
+          invoiceNo: invoiceNumber,
+          invoiceId: purchaseInvoice.id,
+          invoiceType: data.invoiceType,
+          vendorId: vendor.id,
+          vendorName: vendor.name,
+          totalAmount,
+          isCash: data.paymentStatus === 'CASH',
+          safeId: data.paymentStatus === 'CASH' ? data.safeId : null,
+          safeName: safeObj?.name,
+          date: invoiceDate,
+          userId: user.id,
+        })
       },
       { maxWait: 30000, timeout: 60000 }
     )
@@ -314,12 +293,14 @@ export async function createPurchaseInvoice(data: PurchaseInvoicePayload) {
     revalidatePath('/admin/reports')
     revalidatePath('/admin/reports/financial')
     revalidatePath('/admin/journal-entries')
+    revalidatePath('/admin/chart-of-accounts')
 
     return {
       success: true,
-      message: data.invoiceType === 'PURCHASE' 
-        ? `تم حفظ فاتورة المشتريات رقم #${invoiceNumber} وتوريدها للمخزن وترحيلها محاسبياً بنجاح` 
-        : `تم حفظ مرتجع المشتريات رقم #${invoiceNumber} وخصمها من المخزن بنجاح`
+      message:
+        data.invoiceType === 'PURCHASE'
+          ? `تم حفظ فاتورة المشتريات رقم #${invoiceNumber} وتوريدها للمخزن وترحيلها محاسبياً بنجاح`
+          : `تم حفظ مرتجع المشتريات رقم #${invoiceNumber} وخصمها من المخزن وترحيلها محاسبياً بنجاح`,
     }
   } catch (error: any) {
     console.error('Error creating purchase invoice:', error)
@@ -327,7 +308,6 @@ export async function createPurchaseInvoice(data: PurchaseInvoicePayload) {
   }
 }
 
-// استرجاع تفاصيل بنود الفاتورة
 export async function getPurchaseInvoiceDetails(invoiceNumber: string) {
   try {
     await checkAuthorizedUser()
@@ -337,9 +317,9 @@ export async function getPurchaseInvoiceDetails(invoiceNumber: string) {
       include: {
         vendor: true,
         items: {
-          include: { product: true }
-        }
-      }
+          include: { product: true },
+        },
+      },
     })
 
     if (invoice) {
@@ -354,7 +334,7 @@ export async function getPurchaseInvoiceDetails(invoiceNumber: string) {
           vendorName: invoice.vendor.name,
           date: invoice.date.toISOString().split('T')[0],
           notes: invoice.notes || '',
-          items: invoice.items.map(it => ({
+          items: invoice.items.map((it) => ({
             id: it.id,
             productId: it.productId,
             modelNo: it.product.modelNo,
@@ -362,15 +342,15 @@ export async function getPurchaseInvoiceDetails(invoiceNumber: string) {
             quantity: it.quantity,
             cost: it.cost,
             price: it.price,
-            description: it.description || ''
-          }))
-        }
+            description: it.description || '',
+          })),
+        },
       }
     }
 
     const transactions = await prisma.vendorTransaction.findMany({
       where: { reference: invoiceNumber },
-      include: { product: true, vendor: true }
+      include: { product: true, vendor: true },
     })
 
     if (transactions.length > 0) {
@@ -386,7 +366,7 @@ export async function getPurchaseInvoiceDetails(invoiceNumber: string) {
           vendorName: first.vendor.name,
           date: first.createdAt.toISOString().split('T')[0],
           notes: '',
-          items: transactions.map(t => ({
+          items: transactions.map((t) => ({
             id: t.id,
             productId: t.productId,
             modelNo: t.product?.modelNo || '',
@@ -394,9 +374,9 @@ export async function getPurchaseInvoiceDetails(invoiceNumber: string) {
             quantity: t.quantity || 1,
             cost: t.quantity ? t.amount / t.quantity : t.amount,
             price: t.product?.price || 0,
-            description: t.description || ''
-          }))
-        }
+            description: t.description || '',
+          })),
+        },
       }
     }
 
@@ -406,18 +386,17 @@ export async function getPurchaseInvoiceDetails(invoiceNumber: string) {
   }
 }
 
-// تحديث بنود الفاتورة وإعادة وزن المخزون الكلي ومخزن المستودع مع قيد الأستاذ
 export async function updatePurchaseInvoice(invoiceNumber: string, data: PurchaseInvoicePayload) {
   try {
     const user = await checkAuthorizedUser()
 
     const oldInvoice = await prisma.purchaseInvoice.findUnique({
       where: { invoiceNo: invoiceNumber },
-      include: { items: true }
+      include: { items: true },
     })
 
     const vendor = await prisma.vendor.findUnique({
-      where: { id: data.vendorId }
+      where: { id: data.vendorId },
     })
 
     if (!vendor) return { success: false, error: 'المورد غير موجود' }
@@ -429,179 +408,174 @@ export async function updatePurchaseInvoice(invoiceNumber: string, data: Purchas
 
     const invoiceDate = data.date ? new Date(data.date) : new Date()
 
-    await prisma.$transaction(async (tx) => {
-      const targetWarehouse = await getTargetWarehouse(tx, data.warehouseId)
+    await prisma.$transaction(
+      async (tx) => {
+        const targetWarehouse = await getTargetWarehouse(tx, data.warehouseId)
 
-      // 1. عكس الأثر القديم للمخزون
-      if (oldInvoice) {
-        const isOldPurchase = oldInvoice.invoiceType === 'PURCHASE'
-        for (const it of oldInvoice.items) {
-          const delta = isOldPurchase ? -it.quantity : it.quantity
-          await tx.product.update({
-            where: { id: it.productId },
-            data: { currentStock: { increment: delta } }
-          })
-          await tx.warehouseStock.updateMany({
-            where: { productId: it.productId, warehouseId: targetWarehouse.id },
-            data: { quantity: { increment: delta } }
-          })
-        }
-      } else {
-        const oldTrans = await tx.vendorTransaction.findMany({ where: { reference: invoiceNumber } })
-        for (const t of oldTrans) {
-          if (t.productId && t.quantity) {
-            const delta = t.type === 'PURCHASE' ? -t.quantity : t.quantity
+        if (oldInvoice) {
+          const isOldPurchase = oldInvoice.invoiceType === 'PURCHASE'
+          for (const it of oldInvoice.items) {
+            const delta = isOldPurchase ? -it.quantity : it.quantity
             await tx.product.update({
-              where: { id: t.productId },
-              data: { currentStock: { increment: delta } }
+              where: { id: it.productId },
+              data: { currentStock: { increment: delta } },
             })
             await tx.warehouseStock.updateMany({
-              where: { productId: t.productId, warehouseId: targetWarehouse.id },
-              data: { quantity: { increment: delta } }
+              where: { productId: it.productId, warehouseId: targetWarehouse.id },
+              data: { quantity: { increment: delta } },
             })
           }
-        }
-      }
-
-      // 2. حذف السندات والبيانات والقيود المحاسبية القديمة
-      await tx.payment.deleteMany({ where: { description: { contains: `#${invoiceNumber}` } } })
-      await tx.vendorTransaction.deleteMany({ where: { reference: invoiceNumber } })
-      await (tx as any).journalEntry.deleteMany({ where: { reference: `PUR-${invoiceNumber}` } })
-      await tx.purchaseInvoice.deleteMany({ where: { invoiceNo: invoiceNumber } })
-
-      // 3. تطبيق الفاتورة الجديدة بالكامل
-      const isPurchase = data.invoiceType === 'PURCHASE'
-      const transType = isPurchase ? 'PURCHASE' : 'RETURN'
-      let totalAmount = 0
-
-      const newInv = await tx.purchaseInvoice.create({
-        data: {
-          invoiceNo: invoiceNumber,
-          invoiceType: data.invoiceType,
-          paymentStatus: data.paymentStatus,
-          date: invoiceDate,
-          totalAmount: 0,
-          notes: data.notes || '',
-          vendorId: vendor.id,
-          safeId: data.paymentStatus === 'CASH' ? data.safeId : null,
-          userId: user.id
-        }
-      })
-
-      for (const item of data.items) {
-        const qty = Number(item.quantity) || 0
-        const cost = Number(item.cost) || 0
-        const price = Number(item.price) || (cost * 1.25)
-        const modelNo = String(item.modelNo).trim()
-        const color = String(item.color).trim() || 'افتراضي'
-
-        if (!modelNo || qty <= 0) continue
-
-        totalAmount += (qty * cost)
-
-        let product = await tx.product.findUnique({
-          where: { modelNo_color: { modelNo, color } }
-        })
-
-        const stockChange = isPurchase ? qty : -qty
-
-        if (product) {
-          product = await tx.product.update({
-            where: { id: product.id },
-            data: {
-              currentStock: { increment: stockChange },
-              cost: cost > 0 ? cost : product.cost,
-              vendor: vendor.name,
-              vendorId: vendor.id,
-              description: item.description || product.description
-            }
-          })
         } else {
-          product = await tx.product.create({
-            data: {
-              modelNo,
-              color,
-              stockQty: 0,
-              currentStock: stockChange,
-              cost,
-              price,
-              vendor: vendor.name,
-              vendorId: vendor.id,
-              description: item.description || ''
+          const oldTrans = await tx.vendorTransaction.findMany({ where: { reference: invoiceNumber } })
+          for (const t of oldTrans) {
+            if (t.productId && t.quantity) {
+              const delta = t.type === 'PURCHASE' ? -t.quantity : t.quantity
+              await tx.product.update({
+                where: { id: t.productId },
+                data: { currentStock: { increment: delta } },
+              })
+              await tx.warehouseStock.updateMany({
+                where: { productId: t.productId, warehouseId: targetWarehouse.id },
+                data: { quantity: { increment: delta } },
+              })
             }
+          }
+        }
+
+        await tx.payment.deleteMany({ where: { description: { contains: `#${invoiceNumber}` } } })
+        await tx.vendorTransaction.deleteMany({ where: { reference: invoiceNumber } })
+        await removeAutoEntriesByReferences(tx, [`PUR-${invoiceNumber}`])
+        await tx.purchaseInvoice.deleteMany({ where: { invoiceNo: invoiceNumber } })
+
+        const isPurchase = data.invoiceType === 'PURCHASE'
+        const transType = isPurchase ? 'PURCHASE' : 'RETURN'
+        let totalAmount = 0
+
+        const newInv = await tx.purchaseInvoice.create({
+          data: {
+            invoiceNo: invoiceNumber,
+            invoiceType: data.invoiceType,
+            paymentStatus: data.paymentStatus,
+            date: invoiceDate,
+            totalAmount: 0,
+            notes: data.notes || '',
+            vendorId: vendor.id,
+            safeId: data.paymentStatus === 'CASH' ? data.safeId : null,
+            userId: user.id,
+          },
+        })
+
+        for (const item of data.items) {
+          const qty = Number(item.quantity) || 0
+          const cost = Number(item.cost) || 0
+          const price = Number(item.price) || cost * 1.25
+          const modelNo = String(item.modelNo).trim()
+          const color = String(item.color).trim() || 'افتراضي'
+
+          if (!modelNo || qty <= 0) continue
+
+          totalAmount += qty * cost
+
+          let product = await tx.product.findUnique({
+            where: { modelNo_color: { modelNo, color } },
+          })
+
+          const stockChange = isPurchase ? qty : -qty
+
+          if (product) {
+            product = await tx.product.update({
+              where: { id: product.id },
+              data: {
+                currentStock: { increment: stockChange },
+                cost: cost > 0 ? cost : product.cost,
+                vendor: vendor.name,
+                vendorId: vendor.id,
+                description: item.description || product.description,
+              },
+            })
+          } else {
+            product = await tx.product.create({
+              data: {
+                modelNo,
+                color,
+                stockQty: 0,
+                currentStock: stockChange,
+                cost,
+                price,
+                vendor: vendor.name,
+                vendorId: vendor.id,
+                description: item.description || '',
+              },
+            })
+          }
+
+          await tx.purchaseInvoiceItem.create({
+            data: {
+              invoiceId: newInv.id,
+              productId: product.id,
+              quantity: qty,
+              cost: cost,
+              price: price,
+              description: item.description || '',
+            },
+          })
+
+          await tx.warehouseStock.upsert({
+            where: {
+              warehouseId_productId: {
+                warehouseId: targetWarehouse.id,
+                productId: product.id,
+              },
+            },
+            update: {
+              quantity: { increment: stockChange },
+            },
+            create: {
+              warehouseId: targetWarehouse.id,
+              productId: product.id,
+              quantity: Math.max(0, stockChange),
+            },
           })
         }
 
-        await tx.purchaseInvoiceItem.create({
-          data: {
-            invoiceId: newInv.id,
-            productId: product.id,
-            quantity: qty,
-            cost: cost,
-            price: price,
-            description: item.description || ''
-          }
+        await tx.purchaseInvoice.update({
+          where: { id: newInv.id },
+          data: { totalAmount },
         })
 
-        // تحديث رصيد الصنف بالمخزن المستهدف (WarehouseStock)
-        await tx.warehouseStock.upsert({
-          where: {
-            warehouseId_productId: {
-              warehouseId: targetWarehouse.id,
-              productId: product.id
-            }
-          },
-          update: {
-            quantity: { increment: stockChange }
-          },
-          create: {
-            warehouseId: targetWarehouse.id,
-            productId: product.id,
-            quantity: Math.max(0, stockChange)
-          }
-        })
-      }
-
-      await tx.purchaseInvoice.update({
-        where: { id: newInv.id },
-        data: { totalAmount }
-      })
-
-      // سطر واحد مالي فقط في كشف حساب المورد
-      await tx.vendorTransaction.create({
-        data: {
-          vendorId: vendor.id,
-          type: transType,
-          amount: totalAmount,
-          reference: invoiceNumber,
-          description: isPurchase
-            ? `فاتورة مشتريات #${invoiceNumber} (معدلة) - إجمالي ${data.items.length} صنف`
-            : `مرتجع مشتريات #${invoiceNumber} (معدل) - إجمالي ${data.items.length} صنف`,
-          userId: user.id,
-          createdAt: invoiceDate
-        }
-      })
-
-      // حركة الخزنة إن كانت نقداً
-      if (data.paymentStatus === 'CASH' && data.safeId && totalAmount > 0) {
-        await tx.payment.create({
+        await tx.vendorTransaction.create({
           data: {
-            type: isPurchase ? 'OUT' : 'IN',
-            amount: totalAmount,
-            currency: 'EGP',
-            safeId: data.safeId,
             vendorId: vendor.id,
+            type: transType,
+            amount: totalAmount,
+            reference: invoiceNumber,
+            description: isPurchase
+              ? `فاتورة مشتريات #${invoiceNumber} (معدلة) - إجمالي ${data.items.length} صنف`
+              : `مرتجع مشتريات #${invoiceNumber} (معدل) - إجمالي ${data.items.length} صنف`,
             userId: user.id,
-            description: `${isPurchase ? 'سداد نقدي لفاتورة مشتريات' : 'استرداد نقدي لمرتجع'} #${invoiceNumber} للمورد: ${vendor.name}`,
-            createdAt: invoiceDate
-          }
+            createdAt: invoiceDate,
+          },
         })
-      }
 
-      // إعادة ترحيل القيد المحاسبي المحدث
-      if (isPurchase) {
+        if (data.paymentStatus === 'CASH' && data.safeId && totalAmount > 0) {
+          await tx.payment.create({
+            data: {
+              type: isPurchase ? 'OUT' : 'IN',
+              amount: totalAmount,
+              currency: 'EGP',
+              safeId: data.safeId,
+              vendorId: vendor.id,
+              userId: user.id,
+              description: `${isPurchase ? 'سداد نقدي لفاتورة مشتريات' : 'استرداد نقدي لمرتجع'} #${invoiceNumber} للمورد: ${vendor.name}`,
+              createdAt: invoiceDate,
+            },
+          })
+        }
+
         await postPurchaseInvoiceToLedger(tx, {
           invoiceNo: invoiceNumber,
+          invoiceId: newInv.id,
+          invoiceType: data.invoiceType,
           vendorId: vendor.id,
           vendorName: vendor.name,
           totalAmount,
@@ -609,10 +583,11 @@ export async function updatePurchaseInvoice(invoiceNumber: string, data: Purchas
           safeId: data.paymentStatus === 'CASH' ? data.safeId : null,
           safeName: safeObj?.name,
           date: invoiceDate,
-          userId: user.id
+          userId: user.id,
         })
-      }
-    }, { maxWait: 30000, timeout: 60000 })
+      },
+      { maxWait: 30000, timeout: 60000 }
+    )
 
     revalidatePath('/admin/products')
     revalidatePath('/admin/vendors')
@@ -622,6 +597,7 @@ export async function updatePurchaseInvoice(invoiceNumber: string, data: Purchas
     revalidatePath('/admin/reports')
     revalidatePath('/admin/reports/financial')
     revalidatePath('/admin/journal-entries')
+    revalidatePath('/admin/chart-of-accounts')
 
     return { success: true, message: `تم تحديث بنود الفاتورة #${invoiceNumber} والمخزون ودفتر الأستاذ بنجاح` }
   } catch (error: any) {
@@ -630,14 +606,13 @@ export async function updatePurchaseInvoice(invoiceNumber: string, data: Purchas
   }
 }
 
-// دالة حذف وإلغاء فاتورة المشتريات أو المرتجع وعكس أثر المخزون العام ومخزن المستودع مع قيود اليومية
 export async function cancelVendorInvoice(invoiceNumber: string) {
   try {
     await checkAuthorizedUser()
 
     const invoice = await prisma.purchaseInvoice.findUnique({
       where: { invoiceNo: invoiceNumber },
-      include: { items: true }
+      include: { items: true },
     })
 
     await prisma.$transaction(async (tx) => {
@@ -649,11 +624,11 @@ export async function cancelVendorInvoice(invoiceNumber: string) {
           const delta = isPurchase ? -it.quantity : it.quantity
           await tx.product.update({
             where: { id: it.productId },
-            data: { currentStock: { increment: delta } }
+            data: { currentStock: { increment: delta } },
           })
           await tx.warehouseStock.updateMany({
             where: { productId: it.productId, warehouseId: targetWarehouse.id },
-            data: { quantity: { increment: delta } }
+            data: { quantity: { increment: delta } },
           })
         }
         await tx.purchaseInvoice.delete({ where: { id: invoice.id } })
@@ -664,11 +639,11 @@ export async function cancelVendorInvoice(invoiceNumber: string) {
             const delta = t.type === 'PURCHASE' ? -t.quantity : t.quantity
             await tx.product.update({
               where: { id: t.productId },
-              data: { currentStock: { increment: delta } }
+              data: { currentStock: { increment: delta } },
             })
             await tx.warehouseStock.updateMany({
               where: { productId: t.productId, warehouseId: targetWarehouse.id },
-              data: { quantity: { increment: delta } }
+              data: { quantity: { increment: delta } },
             })
           }
         }
@@ -676,8 +651,7 @@ export async function cancelVendorInvoice(invoiceNumber: string) {
 
       await tx.payment.deleteMany({ where: { description: { contains: `#${invoiceNumber}` } } })
       await tx.vendorTransaction.deleteMany({ where: { reference: invoiceNumber } })
-      // حذف القيد المحاسبي المترتب على الفاتورة
-      await (tx as any).journalEntry.deleteMany({ where: { reference: `PUR-${invoiceNumber}` } })
+      await removeAutoEntriesByReferences(tx, [`PUR-${invoiceNumber}`])
     })
 
     revalidatePath('/admin/products')
@@ -687,6 +661,7 @@ export async function cancelVendorInvoice(invoiceNumber: string) {
     revalidatePath('/admin/reports')
     revalidatePath('/admin/reports/financial')
     revalidatePath('/admin/journal-entries')
+    revalidatePath('/admin/chart-of-accounts')
 
     return { success: true, message: `تم إلغاء وحذف الفاتورة #${invoiceNumber} وعكس أثر المخزون والنقدية ودفتر الأستاذ بنجاح` }
   } catch (error: any) {
@@ -705,7 +680,7 @@ export async function searchProductsForPurchase(query: string) {
           { modelNo: { contains: q, mode: 'insensitive' } },
           { color: { contains: q, mode: 'insensitive' } },
           { description: { contains: q, mode: 'insensitive' } },
-        ]
+        ],
       },
       select: {
         id: true,
@@ -714,9 +689,9 @@ export async function searchProductsForPurchase(query: string) {
         cost: true,
         price: true,
         currentStock: true,
-        description: true
+        description: true,
       },
-      take: 25
+      take: 25,
     })
 
     return products
@@ -731,7 +706,7 @@ export async function getModelColors(modelNo: string) {
 
     const products = await prisma.product.findMany({
       where: {
-        modelNo: { equals: modelNo.trim(), mode: 'insensitive' }
+        modelNo: { equals: modelNo.trim(), mode: 'insensitive' },
       },
       select: {
         id: true,
@@ -740,9 +715,9 @@ export async function getModelColors(modelNo: string) {
         cost: true,
         price: true,
         currentStock: true,
-        description: true
+        description: true,
       },
-      orderBy: { color: 'asc' }
+      orderBy: { color: 'asc' },
     })
 
     return products
@@ -755,7 +730,7 @@ export async function fetchProductsForExcelImport(items: { modelNo: string; colo
   try {
     if (!items || items.length === 0) return []
 
-    const modelNos = Array.from(new Set(items.map(i => String(i.modelNo).trim())))
+    const modelNos = Array.from(new Set(items.map((i) => String(i.modelNo).trim())))
 
     const dbProducts = await prisma.product.findMany({
       where: { modelNo: { in: modelNos } },
@@ -766,8 +741,8 @@ export async function fetchProductsForExcelImport(items: { modelNo: string; colo
         cost: true,
         price: true,
         currentStock: true,
-        description: true
-      }
+        description: true,
+      },
     })
 
     return JSON.parse(JSON.stringify(dbProducts))
@@ -795,9 +770,9 @@ export async function createQuickProduct(data: {
       where: {
         modelNo_color: {
           modelNo: data.modelNo.trim(),
-          color: data.color.trim()
-        }
-      }
+          color: data.color.trim(),
+        },
+      },
     })
 
     if (existing) {
@@ -815,14 +790,14 @@ export async function createQuickProduct(data: {
         modelNo: data.modelNo.trim(),
         color: data.color.trim(),
         cost: Number(data.cost) || 0,
-        price: Number(data.price) || (Number(data.cost) * 1.25),
+        price: Number(data.price) || Number(data.cost) * 1.25,
         description: data.description || '',
         vendor: vendorName,
         vendorId: data.vendorId || null,
         stockQty: 0,
         currentStock: 0,
-        status: 'OPEN'
-      }
+        status: 'OPEN',
+      },
     })
 
     revalidatePath('/admin/products')

@@ -4,13 +4,13 @@ import { prisma } from '@/lib/prisma'
 import { getServerSession } from 'next-auth'
 import { authOptions } from '@/auth'
 import { revalidatePath } from 'next/cache'
+import { postInventoryAuditToLedger } from '@/lib/accounting-engine'
 
 interface AuditItemInput {
   productId: string
   actualStock: number
 }
 
-// دالة بحث مخصصة لشاشة الجرد تجلب تفصيل رصيد الصنف في كل مخزن
 export async function searchProductsForAudit(query: string) {
   try {
     if (!query || query.trim().length === 0) return []
@@ -22,7 +22,7 @@ export async function searchProductsForAudit(query: string) {
           { modelNo: { contains: q, mode: 'insensitive' } },
           { color: { contains: q, mode: 'insensitive' } },
           { description: { contains: q, mode: 'insensitive' } },
-        ]
+        ],
       },
       select: {
         id: true,
@@ -34,11 +34,11 @@ export async function searchProductsForAudit(query: string) {
         warehouseStocks: {
           select: {
             warehouseId: true,
-            quantity: true
-          }
-        }
+            quantity: true,
+          },
+        },
       },
-      take: 25
+      take: 25,
     })
 
     return JSON.parse(JSON.stringify(products))
@@ -48,11 +48,10 @@ export async function searchProductsForAudit(query: string) {
   }
 }
 
-// 1. حفظ جرد جديد مع احتساب الرصيد الدفتري بحسب المخزن المختار
 export async function saveInventoryAudit(payload: {
   title?: string
   notes?: string
-  warehouseId?: string // إذا كان 'ALL' أو فارغاً يعتبر جرد شامل
+  warehouseId?: string
   items: AuditItemInput[]
 }) {
   try {
@@ -68,29 +67,30 @@ export async function saveInventoryAudit(payload: {
     const isAllWarehouses = !payload.warehouseId || payload.warehouseId === 'ALL'
     const targetWhId = isAllWarehouses ? null : payload.warehouseId
 
-    const productIds = payload.items.map(i => i.productId)
-    
-    // جلب المنتجات وتفاصيل مخزونها
+    const productIds = payload.items.map((i) => i.productId)
+
     const products = await prisma.product.findMany({
       where: { id: { in: productIds } },
-      select: { 
-        id: true, 
-        currentStock: true, 
+      select: {
+        id: true,
+        currentStock: true,
         cost: true,
-        warehouseStocks: targetWhId ? {
-          where: { warehouseId: targetWhId },
-          select: { quantity: true }
-        } : false
-      }
+        warehouseStocks: targetWhId
+          ? {
+              where: { warehouseId: targetWhId },
+              select: { quantity: true },
+            }
+          : false,
+      },
     })
 
     const productMap = new Map<string, { systemStock: number; cost: number }>()
     products.forEach((p: any) => {
-      let sysStock = p.currentStock // الافتراضي هو الكلي
+      let sysStock = p.currentStock
       if (targetWhId && p.warehouseStocks && p.warehouseStocks.length > 0) {
         sysStock = p.warehouseStocks[0].quantity || 0
       } else if (targetWhId) {
-        sysStock = 0 // الصنف ليس له رصيد في هذا المخزن المحدد
+        sysStock = 0
       }
       productMap.set(p.id, { systemStock: sysStock, cost: p.cost })
     })
@@ -103,7 +103,7 @@ export async function saveInventoryAudit(payload: {
           warehouseId: targetWhId,
           userId: session.user.image as string,
           status: 'PENDING',
-        }
+        },
       })
 
       for (const item of payload.items) {
@@ -119,8 +119,8 @@ export async function saveInventoryAudit(payload: {
             systemStock: sysStock,
             actualStock: actStock,
             difference: diff,
-            costAtAudit: prodData.cost
-          }
+            costAtAudit: prodData.cost,
+          },
         })
       }
 
@@ -133,7 +133,7 @@ export async function saveInventoryAudit(payload: {
     return {
       success: true,
       auditNo: audit.auditNo,
-      message: `تم حفظ الجرد رقم #${audit.auditNo} بنجاح دون المساس بالمخزون الحالي`
+      message: `تم حفظ الجرد رقم #${audit.auditNo} بنجاح دون المساس بالمخزون الحالي`,
     }
   } catch (error: any) {
     console.error('Error saving inventory audit:', error)
@@ -141,16 +141,15 @@ export async function saveInventoryAudit(payload: {
   }
 }
 
-// 2. جلب سجل عمليات الجرد السابقة
 export async function getInventoryAudits() {
   try {
     const audits = await prisma.inventoryAudit.findMany({
       include: {
         user: { select: { id: true, name: true, role: true } },
         warehouse: { select: { id: true, name: true, code: true } },
-        _count: { select: { items: true } }
+        _count: { select: { items: true } },
       },
-      orderBy: { createdAt: 'desc' }
+      orderBy: { createdAt: 'desc' },
     })
 
     return { success: true, audits: JSON.parse(JSON.stringify(audits)) }
@@ -160,7 +159,6 @@ export async function getInventoryAudits() {
   }
 }
 
-// 3. جلب تفاصيل جرد معين بكامل بنوده
 export async function getInventoryAuditDetails(auditId: string) {
   try {
     const audit = await prisma.inventoryAudit.findUnique({
@@ -170,21 +168,21 @@ export async function getInventoryAuditDetails(auditId: string) {
         warehouse: { select: { id: true, name: true, code: true } },
         items: {
           include: {
-            product: { 
-              select: { 
-                id: true, 
-                modelNo: true, 
-                color: true, 
-                currentStock: true, 
-                cost: true, 
+            product: {
+              select: {
+                id: true,
+                modelNo: true,
+                color: true,
+                currentStock: true,
+                cost: true,
                 price: true,
-                warehouseStocks: true
-              } 
-            }
+                warehouseStocks: true,
+              },
+            },
           },
-          orderBy: { createdAt: 'asc' }
-        }
-      }
+          orderBy: { createdAt: 'asc' },
+        },
+      },
     })
 
     if (!audit) return { success: false, error: 'وثيقة الجرد غير موجودة' }
@@ -196,7 +194,6 @@ export async function getInventoryAuditDetails(auditId: string) {
   }
 }
 
-// 4. تعديل كميات الجرد الفعلي داخل وثيقة الجرد قبل التسوية
 export async function updateInventoryAuditItems(auditId: string, items: { id: string; actualStock: number }[]) {
   try {
     const session = await getServerSession(authOptions)
@@ -209,7 +206,7 @@ export async function updateInventoryAuditItems(auditId: string, items: { id: st
 
     const audit = await prisma.inventoryAudit.findUnique({
       where: { id: auditId },
-      include: { items: true }
+      include: { items: true },
     })
 
     if (!audit) return { success: false, error: 'وثيقة الجرد غير موجودة' }
@@ -219,7 +216,7 @@ export async function updateInventoryAuditItems(auditId: string, items: { id: st
 
     await prisma.$transaction(async (tx) => {
       for (const it of items) {
-        const existingItem = audit.items.find(i => i.id === it.id)
+        const existingItem = audit.items.find((i) => i.id === it.id)
         if (existingItem) {
           const actStock = Number(it.actualStock) || 0
           const diff = actStock - existingItem.systemStock
@@ -227,8 +224,8 @@ export async function updateInventoryAuditItems(auditId: string, items: { id: st
             where: { id: it.id },
             data: {
               actualStock: actStock,
-              difference: diff
-            }
+              difference: diff,
+            },
           })
         }
       }
@@ -242,7 +239,6 @@ export async function updateInventoryAuditItems(auditId: string, items: { id: st
   }
 }
 
-// 5. تسوية واعتماد الجرد وتعديل رصيد المخزن المحدد ورصيد الشركة العام
 export async function reconcileInventoryAudit(auditId: string) {
   try {
     const session = await getServerSession(authOptions)
@@ -255,7 +251,14 @@ export async function reconcileInventoryAudit(auditId: string) {
 
     const audit = await prisma.inventoryAudit.findUnique({
       where: { id: auditId },
-      include: { items: true }
+      include: {
+        warehouse: { select: { name: true } },
+        items: {
+          include: {
+            product: { select: { currentStock: true, cost: true } },
+          },
+        },
+      },
     })
 
     if (!audit) return { success: false, error: 'وثيقة الجرد غير موجودة' }
@@ -266,74 +269,97 @@ export async function reconcileInventoryAudit(auditId: string) {
     const isSpecificWarehouse = Boolean(audit.warehouseId)
 
     await prisma.$transaction(async (tx) => {
+      let netCostDiff = 0
+
       for (const item of audit.items) {
+        const unitCost = item.costAtAudit || item.product?.cost || 0
+        let delta = 0
+
         if (isSpecificWarehouse && audit.warehouseId) {
-          // 1. جلب رصيد الصنف السابق في هذا المخزن لحساب فرق التعديل
-          const currentWhStock = await (tx as any).warehouseStock.findUnique({
+          const currentWhStock = await tx.warehouseStock.findUnique({
             where: {
               warehouseId_productId: {
                 warehouseId: audit.warehouseId,
-                productId: item.productId
-              }
-            }
+                productId: item.productId,
+              },
+            },
           })
 
           const oldQtyInThisWh = currentWhStock?.quantity || 0
-          const delta = item.actualStock - oldQtyInThisWh // مقدار الزيادة أو العجز في هذا المخزن
+          delta = item.actualStock - oldQtyInThisWh
 
-          // 2. تحديث رصيد هذا المخزن برقم الجرد الفعلي
-          await (tx as any).warehouseStock.upsert({
+          await tx.warehouseStock.upsert({
             where: {
               warehouseId_productId: {
                 warehouseId: audit.warehouseId,
-                productId: item.productId
-              }
+                productId: item.productId,
+              },
             },
             update: {
-              quantity: item.actualStock
+              quantity: item.actualStock,
             },
             create: {
               warehouseId: audit.warehouseId,
               productId: item.productId,
-              quantity: item.actualStock
-            }
+              quantity: item.actualStock,
+            },
           })
 
-          // 3. تعديل رصيد الشركة العام (currentStock) بمقدار الفرق (delta)
           await tx.product.update({
             where: { id: item.productId },
             data: {
-              currentStock: { increment: delta }
-            }
+              currentStock: { increment: delta },
+            },
           })
         } else {
-          // جرد عام شامل لكل المخازن: تعديل رصيد الشركة المباشر
+          const oldQty = item.product?.currentStock || 0
+          delta = item.actualStock - oldQty
+
           await tx.product.update({
             where: { id: item.productId },
             data: {
-              currentStock: item.actualStock
-            }
+              currentStock: item.actualStock,
+            },
           })
         }
+
+        netCostDiff += delta * unitCost
       }
+
+      const reconciledAt = new Date()
 
       await tx.inventoryAudit.update({
         where: { id: auditId },
         data: {
           status: 'RECONCILED',
-          reconciledAt: new Date()
-        }
+          reconciledAt,
+        },
       })
+
+      // ترحيل قيد تسوية الجرد (زيادة / عجز مخزون) إلى دفتر الأستاذ العام
+      if (Math.abs(netCostDiff) > 0.01) {
+        await postInventoryAuditToLedger(tx, {
+          auditId: audit.id,
+          auditNo: audit.auditNo,
+          warehouseName: audit.warehouse?.name || 'جرد شامل (كل المخازن)',
+          netCostDiff,
+          date: reconciledAt,
+          userId: user.id,
+        })
+      }
     })
 
     revalidatePath('/admin/products')
     revalidatePath('/admin/inventory-audits')
     revalidatePath('/admin/warehouses')
     revalidatePath('/admin/reports')
+    revalidatePath('/admin/reports/financial')
+    revalidatePath('/admin/journal-entries')
+    revalidatePath('/admin/chart-of-accounts')
 
     return {
       success: true,
-      message: `تم بنجاح اعتماد الجرد رقم #${audit.auditNo} وتعديل رصيد المخزن والمخزون العام لـ ${audit.items.length} صنف`
+      message: `تم بنجاح اعتماد الجرد رقم #${audit.auditNo} وتعديل رصيد المخزن وترحيل قيد التسوية لـ ${audit.items.length} صنف`,
     }
   } catch (error: any) {
     console.error('Error reconciling audit:', error)

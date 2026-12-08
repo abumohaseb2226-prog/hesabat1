@@ -4,8 +4,8 @@ import { prisma } from '@/lib/prisma'
 import { getServerSession } from 'next-auth'
 import { authOptions } from '@/auth'
 import { revalidatePath } from 'next/cache'
+import { postOtherAccountToLedger } from '@/lib/accounting-engine'
 
-// فحص أمني صارم: قصر الصلاحية على المحاسب والمدير فقط
 async function checkAccountingAuth() {
   const session = await getServerSession(authOptions)
   if (!session?.user?.image) {
@@ -13,7 +13,7 @@ async function checkAccountingAuth() {
   }
 
   const user = await prisma.user.findUnique({
-    where: { id: session.user.image as string }
+    where: { id: session.user.image as string },
   })
 
   if (!user || !['ADMIN', 'OWNER', 'ACCOUNTANT'].includes(user.role)) {
@@ -23,15 +23,14 @@ async function checkAccountingAuth() {
   return user
 }
 
-// 1. جلب جميع حسابات الدائنين والمدينين والشركاء
 export async function getOtherAccounts() {
   try {
     await checkAccountingAuth()
     const accounts = await prisma.otherAccount.findMany({
       include: {
-        _count: { select: { transactions: true } }
+        _count: { select: { transactions: true } },
       },
-      orderBy: { createdAt: 'desc' }
+      orderBy: { createdAt: 'desc' },
     })
     return { success: true, accounts: JSON.parse(JSON.stringify(accounts)) }
   } catch (error: any) {
@@ -39,7 +38,6 @@ export async function getOtherAccounts() {
   }
 }
 
-// 2. إنشاء حساب دائن / مدين / شريك جديد
 export async function createOtherAccount(data: {
   name: string
   code?: string
@@ -71,8 +69,8 @@ export async function createOtherAccount(data: {
           phone: data.phone?.trim() || '',
           type: data.type,
           notes: data.notes || '',
-          balance: initBal
-        }
+          balance: initBal,
+        },
       })
 
       if (initBal !== 0) {
@@ -82,8 +80,8 @@ export async function createOtherAccount(data: {
             type: 'ADJUSTMENT',
             amount: Math.abs(initBal),
             description: 'رصيد افتتاحي لبداية التعامل',
-            userId: user.id
-          }
+            userId: user.id,
+          },
         })
       }
 
@@ -97,7 +95,6 @@ export async function createOtherAccount(data: {
   }
 }
 
-// 3. استلام سلفة / قرض (دخول نقدية للخزنة أو البنك وزيادة مديونية الدائن)
 export async function recordLoanReceipt(payload: {
   accountId: string
   amount: number
@@ -117,14 +114,12 @@ export async function recordLoanReceipt(payload: {
     const transDate = payload.date ? new Date(payload.date) : new Date()
 
     await prisma.$transaction(async (tx) => {
-      // أ. زيادة مديونية الحساب (له علينا)
       await tx.otherAccount.update({
         where: { id: account.id },
-        data: { balance: { increment: amt } }
+        data: { balance: { increment: amt } },
       })
 
-      // ب. تسجيل حركة القرض
-      await tx.accountTransaction.create({
+      const accTrans = await tx.accountTransaction.create({
         data: {
           accountId: account.id,
           type: 'LOAN_IN',
@@ -133,12 +128,14 @@ export async function recordLoanReceipt(payload: {
           safeId: payload.destination === 'SAFE' ? payload.destinationId : null,
           bankAccountId: payload.destination === 'BANK' ? payload.destinationId : null,
           userId: user.id,
-          transactionDate: transDate
-        }
+          transactionDate: transDate,
+        },
       })
 
-      // ج. إيداع النقدية في الخزنة أو البنك
+      let channelName = ''
       if (payload.destination === 'SAFE') {
+        const safe = await tx.safe.findUnique({ where: { id: payload.destinationId }, select: { name: true } })
+        channelName = safe?.name || 'خزنة'
         await tx.payment.create({
           data: {
             type: 'IN',
@@ -147,37 +144,60 @@ export async function recordLoanReceipt(payload: {
             safeId: payload.destinationId,
             userId: user.id,
             description: `استلام سلفة/قرض من: ${account.name} ${payload.description ? `(${payload.description})` : ''}`,
-            createdAt: transDate
-          }
+            createdAt: transDate,
+          },
         })
       } else {
-        await tx.bankAccount.update({
+        const bank = await tx.bankAccount.update({
           where: { id: payload.destinationId },
-          data: { balance: { increment: amt } }
+          data: { balance: { increment: amt } },
+          select: { bankName: true },
         })
+        channelName = bank.bankName
         await tx.bankTransaction.create({
           data: {
             bankAccountId: payload.destinationId,
             type: 'DEPOSIT',
             amount: amt,
             description: `إيداع سلفة/قرض من: ${account.name}`,
-            transactionDate: transDate
-          }
+            transactionDate: transDate,
+          },
         })
       }
+
+      // ترحيل القيد المحاسبي في دفتر الأستاذ العام
+      await postOtherAccountToLedger(tx, {
+        action: 'LOAN_IN',
+        accountId: account.id,
+        accountName: account.name,
+        accountCategory: account.type as 'CREDITOR' | 'DEBTOR' | 'PARTNER',
+        amount: amt,
+        channelType: payload.destination,
+        channelId: payload.destinationId,
+        channelName,
+        reference: `ACC-IN-${accTrans.id.slice(-6)}`,
+        description: payload.description || `استلام قرض/تمويل من: ${account.name}`,
+        date: transDate,
+        userId: user.id,
+      })
     })
 
     revalidatePath('/admin/debtors-creditors')
     revalidatePath('/admin/cash-management')
     revalidatePath('/admin/reports')
+    revalidatePath('/admin/reports/financial')
+    revalidatePath('/admin/journal-entries')
+    revalidatePath('/admin/chart-of-accounts')
 
-    return { success: true, message: `تم استلام وإيداع مبلغ ${amt.toLocaleString()} ج.م وتثبيت المديونية لحساب ${account.name}` }
+    return {
+      success: true,
+      message: `تم استلام وإيداع مبلغ ${amt.toLocaleString()} ج.م وتثبيت المديونية وقيدها في شجرة الحسابات لحساب ${account.name}`,
+    }
   } catch (error: any) {
     return { success: false, error: error.message }
   }
 }
 
-// 4. سداد سلفة / قرض (خروج نقدية وسداد للدائن)
 export async function recordLoanRepayment(payload: {
   accountId: string
   amount: number
@@ -197,14 +217,12 @@ export async function recordLoanRepayment(payload: {
     const transDate = payload.date ? new Date(payload.date) : new Date()
 
     await prisma.$transaction(async (tx) => {
-      // أ. تخفيض مديونية الحساب
       await tx.otherAccount.update({
         where: { id: account.id },
-        data: { balance: { decrement: amt } }
+        data: { balance: { decrement: amt } },
       })
 
-      // ب. تسجيل حركة السداد
-      await tx.accountTransaction.create({
+      const accTrans = await tx.accountTransaction.create({
         data: {
           accountId: account.id,
           type: 'LOAN_OUT',
@@ -213,12 +231,14 @@ export async function recordLoanRepayment(payload: {
           safeId: payload.source === 'SAFE' ? payload.sourceId : null,
           bankAccountId: payload.source === 'BANK' ? payload.sourceId : null,
           userId: user.id,
-          transactionDate: transDate
-        }
+          transactionDate: transDate,
+        },
       })
 
-      // ج. إخراج النقدية من الخزنة أو البنك
+      let channelName = ''
       if (payload.source === 'SAFE') {
+        const safe = await tx.safe.findUnique({ where: { id: payload.sourceId }, select: { name: true } })
+        channelName = safe?.name || 'خزنة'
         await tx.payment.create({
           data: {
             type: 'OUT',
@@ -227,40 +247,63 @@ export async function recordLoanRepayment(payload: {
             safeId: payload.sourceId,
             userId: user.id,
             description: `رد سداد سلفة/قرض لـ: ${account.name}`,
-            createdAt: transDate
-          }
+            createdAt: transDate,
+          },
         })
       } else {
-        await tx.bankAccount.update({
+        const bank = await tx.bankAccount.update({
           where: { id: payload.sourceId },
-          data: { balance: { decrement: amt } }
+          data: { balance: { decrement: amt } },
+          select: { bankName: true },
         })
+        channelName = bank.bankName
         await tx.bankTransaction.create({
           data: {
             bankAccountId: payload.sourceId,
             type: 'WITHDRAWAL',
             amount: amt,
             description: `سداد سلفة/قرض بنكياً لـ: ${account.name}`,
-            transactionDate: transDate
-          }
+            transactionDate: transDate,
+          },
         })
       }
+
+      // ترحيل القيد المحاسبي في دفتر الأستاذ العام
+      await postOtherAccountToLedger(tx, {
+        action: 'LOAN_OUT',
+        accountId: account.id,
+        accountName: account.name,
+        accountCategory: account.type as 'CREDITOR' | 'DEBTOR' | 'PARTNER',
+        amount: amt,
+        channelType: payload.source,
+        channelId: payload.sourceId,
+        channelName,
+        reference: `ACC-OUT-${accTrans.id.slice(-6)}`,
+        description: payload.description || `سداد سلفة/قرض لحساب: ${account.name}`,
+        date: transDate,
+        userId: user.id,
+      })
     })
 
     revalidatePath('/admin/debtors-creditors')
     revalidatePath('/admin/cash-management')
     revalidatePath('/admin/reports')
+    revalidatePath('/admin/reports/financial')
+    revalidatePath('/admin/journal-entries')
+    revalidatePath('/admin/chart-of-accounts')
 
-    return { success: true, message: `تم سداد مبلغ ${amt.toLocaleString()} ج.م وتخفيض رصيد حساب ${account.name}` }
+    return {
+      success: true,
+      message: `تم سداد مبلغ ${amt.toLocaleString()} ج.م وتخفيض رصيد حساب ${account.name} وترحيل القيد بنجاح`,
+    }
   } catch (error: any) {
     return { success: false, error: error.message }
   }
 }
 
-// 5. العملية الخاصة: سداد مورد مباشرة من السلفة دون المرور بالخزنة!
 export async function recordDirectVendorSettlement(payload: {
-  accountId: string // الحساب المقرض (الدائن)
-  vendorId: string  // المورد المستفيد
+  accountId: string
+  vendorId: string
   amount: number
   notes?: string
   date?: string
@@ -278,14 +321,12 @@ export async function recordDirectVendorSettlement(payload: {
     const transDate = payload.date ? new Date(payload.date) : new Date()
 
     await prisma.$transaction(async (tx) => {
-      // أ. زيادة مديونية الدائن (له علينا) لأنه دفع الفلوس للمورد نيابة عنا
       await tx.otherAccount.update({
         where: { id: account.id },
-        data: { balance: { increment: amt } }
+        data: { balance: { increment: amt } },
       })
 
-      // ب. تسجيل حركة السداد المباشر في كشف الدائن
-      await tx.accountTransaction.create({
+      const accTrans = await tx.accountTransaction.create({
         data: {
           accountId: account.id,
           type: 'DIRECT_VENDOR_SETTLEMENT',
@@ -293,11 +334,10 @@ export async function recordDirectVendorSettlement(payload: {
           vendorId: vendor.id,
           description: `سداد مباشر للمورد (${vendor.name}) نيابة عنا ${payload.notes ? `(${payload.notes})` : ''}`,
           userId: user.id,
-          transactionDate: transDate
-        }
+          transactionDate: transDate,
+        },
       })
 
-      // ج. تخفيض مديونية المورد فورياً في كشف حسابه المالي (VendorTransaction)
       await tx.vendorTransaction.create({
         data: {
           vendorId: vendor.id,
@@ -306,8 +346,23 @@ export async function recordDirectVendorSettlement(payload: {
           reference: `سداد مباشر طرف: ${account.name}`,
           description: `سداد مديونية مسددة مباشرة من طرف الدائن: ${account.name}`,
           userId: user.id,
-          createdAt: transDate
-        }
+          createdAt: transDate,
+        },
+      })
+
+      // ترحيل القيد المحاسبي للسداد المباشر في دفتر الأستاذ العام
+      await postOtherAccountToLedger(tx, {
+        action: 'DIRECT_VENDOR',
+        accountId: account.id,
+        accountName: account.name,
+        accountCategory: account.type as 'CREDITOR' | 'DEBTOR' | 'PARTNER',
+        amount: amt,
+        vendorId: vendor.id,
+        vendorName: vendor.name,
+        reference: `ACC-VND-${accTrans.id.slice(-6)}`,
+        description: `سداد مباشر للمورد (${vendor.name}) من حساب (${account.name})`,
+        date: transDate,
+        userId: user.id,
       })
     })
 
@@ -315,17 +370,19 @@ export async function recordDirectVendorSettlement(payload: {
     revalidatePath('/admin/vendors')
     revalidatePath(`/admin/vendors/${vendor.id}`)
     revalidatePath('/admin/reports')
+    revalidatePath('/admin/reports/financial')
+    revalidatePath('/admin/journal-entries')
+    revalidatePath('/admin/chart-of-accounts')
 
     return {
       success: true,
-      message: `تم بنجاح تخفيض مديونية المورد (${vendor.name}) بقيمة ${amt.toLocaleString()} ج.م وتثبيتها كمديونية لحساب (${account.name})`
+      message: `تم بنجاح تخفيض مديونية المورد (${vendor.name}) بقيمة ${amt.toLocaleString()} ج.م وتثبيتها لحساب (${account.name}) وترحيل القيد`,
     }
   } catch (error: any) {
     return { success: false, error: error.message }
   }
 }
 
-// 6. جلب كشف حساب دائن / مدين تفصيلي
 export async function getOtherAccountLedger(accountId: string) {
   try {
     await checkAccountingAuth()
@@ -338,25 +395,25 @@ export async function getOtherAccountLedger(accountId: string) {
             safe: true,
             bankAccount: true,
             vendor: true,
-            user: { select: { id: true, name: true } }
+            user: { select: { id: true, name: true } },
           },
-          orderBy: { transactionDate: 'asc' }
-        }
-      }
+          orderBy: { transactionDate: 'asc' },
+        },
+      },
     })
 
     if (!account) return { success: false, error: 'الحساب غير موجود' }
 
     let runningBalance = 0
-    const ledger = account.transactions.map(t => {
+    const ledger = account.transactions.map((t) => {
       let debit = 0
       let credit = 0
 
       if (t.type === 'LOAN_IN' || t.type === 'DIRECT_VENDOR_SETTLEMENT') {
-        credit = t.amount // له علينا
+        credit = t.amount
         runningBalance += t.amount
       } else if (t.type === 'LOAN_OUT') {
-        debit = t.amount  // سددنا له
+        debit = t.amount
         runningBalance -= t.amount
       } else if (t.type === 'ADJUSTMENT') {
         credit = t.amount
@@ -374,14 +431,14 @@ export async function getOtherAccountLedger(accountId: string) {
         safeName: t.safe?.name,
         bankName: t.bankAccount?.bankName,
         vendorName: t.vendor?.name,
-        userName: t.user.name
+        userName: t.user.name,
       }
     })
 
     return {
       success: true,
       account: { ...account, balance: runningBalance },
-      ledger
+      ledger,
     }
   } catch (error: any) {
     return { success: false, error: error.message }

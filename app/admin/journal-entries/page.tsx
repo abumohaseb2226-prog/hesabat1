@@ -2,19 +2,37 @@
 
 import { useState, useEffect, useMemo, useRef } from 'react'
 import Link from 'next/link'
-import { 
-  getJournalPrerequisites, 
-  postJournalEntry, 
-  getJournalEntries, 
-  deleteJournalEntry, 
-  JournalLineInput 
+import {
+  getJournalPrerequisites,
+  postJournalEntry,
+  postDraftJournalEntry,
+  reverseManualJournalEntry,
+  getJournalEntries,
+  deleteJournalEntry,
+  JournalLineInput,
 } from '@/app/journal-actions'
+
+const SOURCE_LABELS: Record<string, string> = {
+  MANUAL: 'قيد يدوي',
+  ORDER: 'فاتورة بيع',
+  BAZAAR: 'مبيعات بازار',
+  PURCHASE: 'فاتورة مشتريات',
+  PURCHASE_RETURN: 'مرتجع مشتريات',
+  SALES_RETURN: 'مرتجع مبيعات',
+  PAYMENT: 'سند نقدية',
+  CHECK: 'شيكات وأوراق مالية',
+  ASSET: 'أصل ثابت',
+  AUDIT: 'تسوية جرد',
+  SYSTEM: 'ترحيل آلي',
+}
 
 export default function JournalEntriesPage() {
   const [activeTab, setActiveTab] = useState<'NEW_ENTRY' | 'ENTRIES_LOG'>('ENTRIES_LOG')
   const [loading, setLoading] = useState(true)
   const [isSubmitting, setIsSubmitting] = useState(false)
-  const [deletingId, setDeletingId] = useState<string | null>(null)
+  const [busyId, setBusyId] = useState<string | null>(null)
+  const [statusFilter, setStatusFilter] = useState<'ALL' | 'POSTED' | 'DRAFT' | 'REVERSED'>('ALL')
+  const [logSearch, setLogSearch] = useState('')
 
   const [prereqs, setPrereqs] = useState<{
     customers: any[]
@@ -24,6 +42,7 @@ export default function JournalEntriesPage() {
     employees: any[]
     otherAccounts: any[]
     chartAccounts: any[]
+    costCenters: any[]
   }>({
     customers: [],
     vendors: [],
@@ -31,7 +50,8 @@ export default function JournalEntriesPage() {
     banks: [],
     employees: [],
     otherAccounts: [],
-    chartAccounts: []
+    chartAccounts: [],
+    costCenters: [],
   })
 
   const [entries, setEntries] = useState<any[]>([])
@@ -42,29 +62,25 @@ export default function JournalEntriesPage() {
   const [entryReference, setEntryReference] = useState('')
 
   const [lines, setLines] = useState<JournalLineInput[]>([
-    { accountType: 'SAFE', accountId: '', accountName: '', debit: 0, credit: 0, notes: '' },
-    { accountType: 'CUSTOMER', accountId: '', accountName: '', debit: 0, credit: 0, notes: '' }
+    { chartAccountId: '', accountType: 'CHART_ACCOUNT', accountId: '', accountName: '', costCenterId: '', debit: 0, credit: 0, notes: '' },
+    { chartAccountId: '', accountType: 'CHART_ACCOUNT', accountId: '', accountName: '', costCenterId: '', debit: 0, credit: 0, notes: '' },
   ])
 
-  const [activeSearchLineIndex, setActiveSearchLineIndex] = useState<number | null>(null)
+  const [activeChartSearchIdx, setActiveChartSearchIdx] = useState<number | null>(null)
+  const [chartSearchText, setChartSearchText] = useState('')
+  const [activePartySearchIdx, setActivePartySearchIdx] = useState<number | null>(null)
   const [partySearchText, setPartySearchText] = useState('')
-  const searchDropdownRef = useRef<HTMLDivElement>(null)
+  const dropdownRef = useRef<HTMLDivElement>(null)
 
   const loadInitialData = async () => {
     setLoading(true)
     const [resPre, resEntries] = await Promise.all([
       getJournalPrerequisites(),
-      getJournalEntries(100)
+      getJournalEntries(150),
     ])
 
     if (resPre.success && resPre.data) {
       setPrereqs(resPre.data)
-      if (resPre.data.safes.length > 0) {
-        setLines(prev => [
-          { ...prev[0], accountId: resPre.data.safes[0].id, accountName: `خزنة: ${resPre.data.safes[0].name}` },
-          prev[1]
-        ])
-      }
     }
     if (resEntries.success && resEntries.entries) {
       setEntries(resEntries.entries)
@@ -76,8 +92,9 @@ export default function JournalEntriesPage() {
     loadInitialData()
 
     const handleClickOutside = (e: MouseEvent) => {
-      if (searchDropdownRef.current && !searchDropdownRef.current.contains(e.target as Node)) {
-        setActiveSearchLineIndex(null)
+      if (dropdownRef.current && !dropdownRef.current.contains(e.target as Node)) {
+        setActiveChartSearchIdx(null)
+        setActivePartySearchIdx(null)
       }
     }
     document.addEventListener('mousedown', handleClickOutside)
@@ -90,7 +107,7 @@ export default function JournalEntriesPage() {
   const isBalanced = isFinite(difference) && difference === 0 && totalDebit > 0
 
   const updateLine = (index: number, updates: Partial<JournalLineInput>) => {
-    setLines(prev => {
+    setLines((prev) => {
       const copy = [...prev]
       copy[index] = { ...copy[index], ...updates }
       return copy
@@ -98,89 +115,87 @@ export default function JournalEntriesPage() {
   }
 
   const addLine = () => {
-    setLines(prev => [
+    setLines((prev) => [
       ...prev,
-      { accountType: 'CUSTOMER', accountId: '', accountName: '', debit: 0, credit: 0, notes: '' }
+      { chartAccountId: '', accountType: 'CHART_ACCOUNT', accountId: '', accountName: '', costCenterId: '', debit: 0, credit: 0, notes: '' },
     ])
   }
 
   const removeLine = (index: number) => {
     if (lines.length <= 2) return alert('يجب أن يتكون القيد من سطرين على الأقل')
-    setLines(prev => prev.filter((_, i) => i !== index))
+    setLines((prev) => prev.filter((_, i) => i !== index))
   }
 
-  const handleAccountTypeChange = (index: number, newType: any) => {
-    let defaultId = ''
-    let defaultName = ''
+  const chartSearchResults = useMemo(() => {
+    const q = chartSearchText.trim().toLowerCase()
+    return prereqs.chartAccounts
+      .filter((ca) => !q || ca.name.toLowerCase().includes(q) || ca.code.toLowerCase().includes(q))
+      .slice(0, 25)
+  }, [chartSearchText, prereqs.chartAccounts])
 
-    if (newType === 'SAFE' && prereqs.safes.length > 0) {
-      defaultId = prereqs.safes[0].id
-      defaultName = `خزنة: ${prereqs.safes[0].name}`
-    } else if (newType === 'BANK' && prereqs.banks.length > 0) {
-      defaultId = prereqs.banks[0].id
-      defaultName = `بنك: ${prereqs.banks[0].bankName}`
-    } else if (newType === 'EMPLOYEE' && prereqs.employees.length > 0) {
-      defaultId = prereqs.employees[0].id
-      defaultName = `موظف: ${prereqs.employees[0].name}`
-    } else if (newType === 'OTHER_ACCOUNT' && prereqs.otherAccounts.length > 0) {
-      defaultId = prereqs.otherAccounts[0].id
-      defaultName = `${prereqs.otherAccounts[0].name} (${prereqs.otherAccounts[0].type})`
-    } else if (newType === 'CHART_ACCOUNT' && prereqs.chartAccounts.length > 0) {
-      defaultId = prereqs.chartAccounts[0].id
-      defaultName = `${prereqs.chartAccounts[0].name} (${prereqs.chartAccounts[0].code})`
-    } else if (newType === 'EXPENSE') {
-      defaultName = 'مصروفات عمومية وتشغيلية'
-    } else if (newType === 'REVENUE') {
-      defaultName = 'إيرادات متنوعة'
-    }
-
-    updateLine(index, {
-      accountType: newType,
-      accountId: defaultId,
-      accountName: defaultName
-    })
-  }
-
-  const liveSearchResults = useMemo(() => {
-    if (activeSearchLineIndex === null) return []
-    const line = lines[activeSearchLineIndex]
+  const partySearchResults = useMemo(() => {
+    if (activePartySearchIdx === null) return []
+    const line = lines[activePartySearchIdx]
     const q = partySearchText.trim().toLowerCase()
 
     if (line.accountType === 'CUSTOMER') {
-      return prereqs.customers.filter(c =>
-        !q || c.name.toLowerCase().includes(q) || (c.phone && c.phone.includes(q)) || (c.code && c.code.toLowerCase().includes(q))
-      ).slice(0, 20)
+      return prereqs.customers
+        .filter((c) => !q || c.name.toLowerCase().includes(q) || (c.phone && c.phone.includes(q)) || (c.code && c.code.toLowerCase().includes(q)))
+        .slice(0, 20)
     }
-
     if (line.accountType === 'VENDOR') {
-      return prereqs.vendors.filter(v =>
-        !q || v.name.toLowerCase().includes(q) || (v.phone && v.phone.includes(q)) || (v.code && v.code.toLowerCase().includes(q))
-      ).slice(0, 20)
+      return prereqs.vendors
+        .filter((v) => !q || v.name.toLowerCase().includes(q) || (v.phone && v.phone.includes(q)) || (v.code && v.code.toLowerCase().includes(q)))
+        .slice(0, 20)
     }
-
-    if (line.accountType === 'CHART_ACCOUNT') {
-      return prereqs.chartAccounts.filter(ca =>
-        !q || ca.name.toLowerCase().includes(q) || ca.code.toLowerCase().includes(q)
-      ).slice(0, 20)
-    }
-
     return []
-  }, [activeSearchLineIndex, partySearchText, lines, prereqs])
+  }, [activePartySearchIdx, partySearchText, lines, prereqs.customers, prereqs.vendors])
 
-  const handleSaveEntry = async (e: React.FormEvent) => {
-    e.preventDefault()
+  const handleSelectChartAccount = (idx: number, acc: any) => {
+    const subType = (acc.subLedgerType || 'CHART_ACCOUNT') as JournalLineInput['accountType']
+    let defaultSubId = ''
+    let defaultDisplay = `${acc.code} - ${acc.name}`
 
-    if (!isBalanced) {
-      return alert(`لا يمكن ترحيل القيد! القيد غير متزن والفرق الحالي: ${difference} ج.م`)
+    if (subType === 'SAFE' && prereqs.safes.length > 0) {
+      defaultSubId = prereqs.safes[0].id
+      defaultDisplay = `${acc.name} (${prereqs.safes[0].name})`
+    } else if (subType === 'BANK' && prereqs.banks.length > 0) {
+      defaultSubId = prereqs.banks[0].id
+      defaultDisplay = `${acc.name} (${prereqs.banks[0].bankName})`
+    } else if (subType === 'EMPLOYEE' && prereqs.employees.length > 0) {
+      defaultSubId = prereqs.employees[0].id
+      defaultDisplay = `${acc.name} (${prereqs.employees[0].name})`
+    } else if (subType === 'OTHER_ACCOUNT' && prereqs.otherAccounts.length > 0) {
+      defaultSubId = prereqs.otherAccounts[0].id
+      defaultDisplay = `${acc.name} (${prereqs.otherAccounts[0].name})`
+    } else if (subType === 'CUSTOMER' || subType === 'VENDOR') {
+      defaultDisplay = `${acc.code} - ${acc.name}`
     }
+
+    updateLine(idx, {
+      chartAccountId: acc.id,
+      chartAccountCode: acc.code,
+      accountType: subType === 'FIXED_ASSET' as any ? 'CHART_ACCOUNT' : subType,
+      accountId: defaultSubId,
+      accountName: defaultDisplay,
+    })
+    setActiveChartSearchIdx(null)
+  }
+
+  const handleSaveEntry = async (targetStatus: 'POSTED' | 'DRAFT') => {
+    if (!entryDescription.trim()) return alert('البيان العام للقيد مطلوب')
+    if (!isBalanced) return alert(`لا يمكن الحفظ! القيد غير متزن والفرق: ${difference} ج.م`)
 
     for (let i = 0; i < lines.length; i++) {
       const l = lines[i]
-      if (!l.accountName.trim()) {
-        return alert(`يرجى تحديد الحساب في السطر رقم (${i + 1})`)
+      if (!l.chartAccountId) {
+        return alert(`يرجى اختيار الحساب من شجرة الحسابات في السطر (${i + 1})`)
       }
       if ((l.debit <= 0 && l.credit <= 0) || (l.debit > 0 && l.credit > 0)) {
-        return alert(`يرجى كتابة القيمة في خانة واحدة فقط (إما مدين أو دائن) في السطر رقم (${i + 1})`)
+        return alert(`يرجى إدخال القيمة في خانة واحدة فقط (مدين أو دائن) في السطر (${i + 1})`)
+      }
+      if ((l.accountType === 'CUSTOMER' || l.accountType === 'VENDOR') && !l.accountId) {
+        return alert(`يرجى تحديد العميل/المورد في السطر (${i + 1})`)
       }
     }
 
@@ -189,7 +204,8 @@ export default function JournalEntriesPage() {
       date: entryDate,
       description: entryDescription,
       reference: entryReference,
-      lines
+      status: targetStatus,
+      lines,
     })
     setIsSubmitting(false)
 
@@ -198,44 +214,79 @@ export default function JournalEntriesPage() {
       setEntryDescription('')
       setEntryReference('')
       setLines([
-        { accountType: 'SAFE', accountId: prereqs.safes[0]?.id || '', accountName: `خزنة: ${prereqs.safes[0]?.name || ''}`, debit: 0, credit: 0, notes: '' },
-        { accountType: 'CUSTOMER', accountId: '', accountName: '', debit: 0, credit: 0, notes: '' }
+        { chartAccountId: '', accountType: 'CHART_ACCOUNT', accountId: '', accountName: '', costCenterId: '', debit: 0, credit: 0, notes: '' },
+        { chartAccountId: '', accountType: 'CHART_ACCOUNT', accountId: '', accountName: '', costCenterId: '', debit: 0, credit: 0, notes: '' },
       ])
-      loadInitialData()
+      await loadInitialData()
       setActiveTab('ENTRIES_LOG')
     } else {
       alert('❌ خطأ: ' + res.error)
     }
   }
 
-  // حذف قيد
-  const handleDeleteEntry = async (entryId: string, entryNo: number) => {
-    if (!confirm(`هل أنت متأكد من حذف القيد رقم #${entryNo} نهائياً؟ سيتم التراجع عن أثره المحاسبي في الخزائن والحسابات.`)) return
-
-    setDeletingId(entryId)
-    const res = await deleteJournalEntry(entryId)
-    setDeletingId(null)
-
+  const handlePostDraft = async (entryId: string, entryNo: number) => {
+    if (!confirm(`هل تريد ترحيل المسودة #${entryNo} واعتماد أثرها في الحسابات؟`)) return
+    setBusyId(entryId)
+    const res = await postDraftJournalEntry(entryId)
+    setBusyId(null)
     if (res.success) {
       alert(res.message)
       loadInitialData()
     } else {
-      alert('❌ خطأ: ' + res.error)
+      alert('❌ ' + res.error)
     }
   }
 
+  const handleReverseEntry = async (entryId: string, entryNo: number) => {
+    if (!confirm(`هل تريد إنشاء قيد عكسي لإلغاء القيد رقم #${entryNo}؟`)) return
+    setBusyId(entryId)
+    const res = await reverseManualJournalEntry(entryId)
+    setBusyId(null)
+    if (res.success) {
+      alert(res.message)
+      loadInitialData()
+    } else {
+      alert('❌ ' + res.error)
+    }
+  }
+
+  const handleDeleteDraft = async (entryId: string, entryNo: number) => {
+    if (!confirm(`هل تريد حذف مسودة القيد رقم #${entryNo}؟`)) return
+    setBusyId(entryId)
+    const res = await deleteJournalEntry(entryId)
+    setBusyId(null)
+    if (res.success) {
+      alert(res.message)
+      loadInitialData()
+    } else {
+      alert('❌ ' + res.error)
+    }
+  }
+
+  const filteredEntries = useMemo(() => {
+    const q = logSearch.trim().toLowerCase()
+    return entries.filter((e) => {
+      if (statusFilter !== 'ALL' && e.status !== statusFilter) return false
+      if (!q) return true
+      return (
+        String(e.entryNo).includes(q) ||
+        e.description?.toLowerCase().includes(q) ||
+        e.reference?.toLowerCase().includes(q) ||
+        e.lines?.some((l: any) => l.accountName?.toLowerCase().includes(q))
+      )
+    })
+  }, [entries, statusFilter, logSearch])
+
   return (
     <div className="min-h-screen bg-slate-900 text-slate-100 p-4 md:p-8 font-sans pb-36" dir="rtl">
-      
-      {/* الهيدر العلوي */}
-      <div className="max-w-6xl mx-auto flex flex-col md:flex-row justify-between items-start md:items-center gap-4 bg-slate-800 border border-slate-700 p-6 rounded-2xl shadow-xl mb-6">
+      <div className="max-w-7xl mx-auto flex flex-col md:flex-row justify-between items-start md:items-center gap-4 bg-slate-800 border border-slate-700 p-6 rounded-2xl shadow-xl mb-6">
         <div>
           <div className="flex items-center gap-3">
             <span className="text-3xl">⚖️</span>
             <div>
-              <h1 className="text-2xl md:text-3xl font-black text-white">قيود اليومية العامة (Journal Entries)</h1>
+              <h1 className="text-2xl md:text-3xl font-black text-white">قيود اليومية العامة (ERP)</h1>
               <p className="text-slate-400 text-xs mt-1">
-                إنشاء قيود محاسبية متزنة، ومتابعة وحذف القيود غير المرغوب فيها
+                الترحيل المباشر على شجرة الحسابات ومراكز التكلفة مع دعم المسودات والقيود العكسية
               </p>
             </div>
           </div>
@@ -245,24 +296,29 @@ export default function JournalEntriesPage() {
           <div className="bg-slate-900 p-1 rounded-xl border border-slate-700 flex gap-1">
             <button
               onClick={() => setActiveTab('ENTRIES_LOG')}
-              className={`px-4 py-2 rounded-lg text-xs font-bold transition flex items-center gap-1.5 ${
+              className={`px-4 py-2 rounded-lg text-xs font-bold transition ${
                 activeTab === 'ENTRIES_LOG' ? 'bg-blue-600 text-white shadow-md' : 'text-slate-400 hover:bg-slate-800'
               }`}
             >
-              <span>📋</span>
-              <span>سجل القيود المرحلة ({entries.length})</span>
+              📋 سجل القيود ({entries.length})
             </button>
 
             <button
               onClick={() => setActiveTab('NEW_ENTRY')}
-              className={`px-4 py-2 rounded-lg text-xs font-bold transition flex items-center gap-1.5 ${
+              className={`px-4 py-2 rounded-lg text-xs font-bold transition ${
                 activeTab === 'NEW_ENTRY' ? 'bg-amber-600 text-white shadow-md' : 'text-slate-400 hover:bg-slate-800'
               }`}
             >
-              <span>✏️</span>
-              <span>إنشاء قيد جديد</span>
+              ✏️ إنشاء قيد جديد
             </button>
           </div>
+
+          <Link
+            href="/admin/chart-of-accounts"
+            className="text-xs text-teal-300 bg-teal-600/20 hover:bg-teal-600 hover:text-white border border-teal-500/40 px-3.5 py-2 rounded-xl font-bold transition"
+          >
+            🌳 شجرة الحسابات
+          </Link>
 
           <Link href="/admin" className="text-xs text-slate-300 bg-slate-700 hover:bg-slate-600 px-3.5 py-2 rounded-xl font-bold transition">
             ← لوحة التحكم
@@ -270,13 +326,10 @@ export default function JournalEntriesPage() {
         </div>
       </div>
 
-      <div className="max-w-6xl mx-auto">
-
-        {/* نموذج القيد الجديد */}
+      <div className="max-w-7xl mx-auto">
         {activeTab === 'NEW_ENTRY' && (
-          <form onSubmit={handleSaveEntry} className="space-y-6">
-            
-            <div className="bg-slate-800 border border-slate-700 p-5 rounded-2xl shadow-lg grid grid-cols-1 md:grid-cols-3 gap-4">
+          <div className="space-y-6" ref={dropdownRef}>
+            <div className="bg-slate-800 border border-slate-700 p-5 rounded-2xl shadow-lg grid grid-cols-1 md:grid-cols-4 gap-4">
               <div>
                 <label className="block text-xs font-bold text-slate-300 mb-1">📅 تاريخ القيد *</label>
                 <input
@@ -289,193 +342,224 @@ export default function JournalEntriesPage() {
               </div>
 
               <div className="md:col-span-2">
-                <label className="block text-xs font-bold text-slate-300 mb-1">📝 البيان العام للقيد (شرح العملية) *</label>
+                <label className="block text-xs font-bold text-slate-300 mb-1">📝 البيان العام للقيد *</label>
                 <input
                   type="text"
                   required
-                  placeholder="مثال: إثبات خصم مسموح به للعميل، سداد إيجار، تسوية مديونية..."
+                  placeholder="مثال: سداد إيجار المعرض لشهر ديسمبر، قيد تسوية..."
                   value={entryDescription}
                   onChange={(e) => setEntryDescription(e.target.value)}
                   className="w-full bg-slate-950 border border-slate-700 rounded-xl p-3 text-white text-sm font-bold outline-none focus:border-amber-500"
+                />
+              </div>
+
+              <div>
+                <label className="block text-xs font-bold text-slate-300 mb-1">رقم مستند / مرجع (اختياري)</label>
+                <input
+                  type="text"
+                  placeholder="مثال: DOC-201"
+                  value={entryReference}
+                  onChange={(e) => setEntryReference(e.target.value)}
+                  className="w-full bg-slate-950 border border-slate-700 rounded-xl p-3 text-white text-sm font-mono outline-none focus:border-amber-500"
                 />
               </div>
             </div>
 
             <div className="bg-slate-800 border border-slate-700 rounded-2xl shadow-xl overflow-visible">
               <div className="p-4 bg-slate-900 border-b border-slate-700 flex justify-between items-center rounded-t-2xl">
-                <h3 className="font-bold text-white text-sm flex items-center gap-2">
-                  <span>📑 بنود القيد المحاسبي المزدوج</span>
-                  <span className="text-xs text-slate-400 font-normal">(حدد الحساب، واكتب القيمة في المدين أو الدائن)</span>
-                </h3>
-
+                <h3 className="font-bold text-white text-sm">📑 بنود القيد المربوطة بشجرة الحسابات</h3>
                 <button
                   type="button"
                   onClick={addLine}
-                  className="bg-blue-600 hover:bg-blue-500 text-white px-3 py-1.5 rounded-lg text-xs font-bold transition flex items-center gap-1 shadow"
+                  className="bg-blue-600 hover:bg-blue-500 text-white px-3 py-1.5 rounded-lg text-xs font-bold transition shadow"
                 >
-                  <span>➕</span>
-                  <span>إضافة طرف للقيد</span>
+                  ➕ إضافة طرف
                 </button>
               </div>
 
-              <div className="p-4 overflow-x-auto min-h-[300px]">
+              <div className="p-4 overflow-x-auto min-h-[320px]">
                 <table className="w-full text-right text-sm">
                   <thead className="text-xs font-bold text-slate-300 uppercase border-b border-slate-700">
                     <tr>
-                      <th className="p-2.5 w-12 text-center">#</th>
-                      <th className="p-2.5 w-44">نوع الحساب</th>
-                      <th className="p-2.5">اسم الحساب / الطرف (بحث لايف)</th>
-                      <th className="p-2.5 text-center w-36 text-emerald-400">مدين (منه)</th>
-                      <th className="p-2.5 text-center w-36 text-rose-400">دائن (له)</th>
-                      <th className="p-2.5 w-48">البيان التفصيلي</th>
-                      <th className="p-2.5 w-12 text-center">حذف</th>
+                      <th className="p-2.5 w-10 text-center">#</th>
+                      <th className="p-2.5 min-w-[240px]">حساب الشجرة (بحث بالكود أو الاسم) *</th>
+                      <th className="p-2.5 min-w-[200px]">الحساب المساعد (إن وجد)</th>
+                      <th className="p-2.5 w-40">مركز التكلفة</th>
+                      <th className="p-2.5 text-center w-32 text-emerald-400">مدين</th>
+                      <th className="p-2.5 text-center w-32 text-rose-400">دائن</th>
+                      <th className="p-2.5 w-40">ملاحظات</th>
+                      <th className="p-2.5 w-10 text-center">حذف</th>
                     </tr>
                   </thead>
                   <tbody className="divide-y divide-slate-700/60">
                     {lines.map((line, idx) => {
-                      const isCustomer = line.accountType === 'CUSTOMER'
-                      const isVendor = line.accountType === 'VENDOR'
-                      const isSafe = line.accountType === 'SAFE'
-                      const isBank = line.accountType === 'BANK'
-                      const isEmployee = line.accountType === 'EMPLOYEE'
-                      const isOther = line.accountType === 'OTHER_ACCOUNT'
-                      const isChart = line.accountType === 'CHART_ACCOUNT'
-                      const isSearchingThisLine = activeSearchLineIndex === idx
+                      const selectedAcc = prereqs.chartAccounts.find((a) => a.id === line.chartAccountId)
+                      const isSearchingChart = activeChartSearchIdx === idx
+                      const isSearchingParty = activePartySearchIdx === idx
 
                       return (
-                        <tr key={idx} className="hover:bg-slate-700/30 transition">
-                          <td className="p-2.5 text-center font-bold text-xs text-slate-500">{idx + 1}</td>
+                        <tr key={idx} className="hover:bg-slate-700/20">
+                          <td className="p-2 text-center text-xs font-bold text-slate-500">{idx + 1}</td>
 
-                          <td className="p-2">
-                            <select
-                              value={line.accountType}
-                              onChange={(e) => handleAccountTypeChange(idx, e.target.value)}
-                              className="w-full bg-slate-950 border border-slate-700 rounded-xl p-2.5 text-xs font-bold text-white outline-none focus:border-amber-500"
-                            >
-                              <option value="CUSTOMER">👤 حساب عميل</option>
-                              <option value="VENDOR">🏪 حساب مورد</option>
-                              <option value="SAFE">🏦 حساب خزينة</option>
-                              <option value="BANK">🏛️ حساب بنكي</option>
-                              <option value="EMPLOYEE">👨‍💼 حساب موظف</option>
-                              <option value="OTHER_ACCOUNT">🤝 دائنون / مدينون / شركاء</option>
-                              <option value="CHART_ACCOUNT">🌳 حساب من شجرة الحسابات</option>
-                              <option value="EXPENSE">💸 مصروف تشغيلي</option>
-                              <option value="REVENUE">📈 إيراد متنوع</option>
-                            </select>
+                          {/* اختيار حساب الشجرة */}
+                          <td className="p-2 relative">
+                            <input
+                              type="text"
+                              placeholder="🔍 ابحث في شجرة الحسابات..."
+                              value={
+                                isSearchingChart
+                                  ? chartSearchText
+                                  : selectedAcc
+                                  ? `${selectedAcc.code} - ${selectedAcc.name}`
+                                  : ''
+                              }
+                              onFocus={() => {
+                                setActiveChartSearchIdx(idx)
+                                setActivePartySearchIdx(null)
+                                setChartSearchText('')
+                              }}
+                              onChange={(e) => setChartSearchText(e.target.value)}
+                              className="w-full bg-slate-950 border border-slate-700 rounded-xl p-2.5 text-xs font-bold text-white outline-none focus:border-teal-500"
+                            />
+
+                            {isSearchingChart && (
+                              <div className="absolute top-full right-0 left-0 z-50 bg-slate-950 border-2 border-teal-500 rounded-xl shadow-2xl mt-1 max-h-60 overflow-y-auto divide-y divide-slate-800">
+                                {chartSearchResults.length === 0 ? (
+                                  <div className="p-3 text-center text-xs text-slate-500">لا توجد حسابات مطابقة</div>
+                                ) : (
+                                  chartSearchResults.map((acc) => (
+                                    <div
+                                      key={acc.id}
+                                      onClick={() => handleSelectChartAccount(idx, acc)}
+                                      className="p-2.5 hover:bg-slate-800 cursor-pointer flex justify-between items-center text-xs"
+                                    >
+                                      <span className="font-bold text-white">{acc.name}</span>
+                                      <span className="font-mono text-amber-400 text-[11px]">{acc.code}</span>
+                                    </div>
+                                  ))
+                                )}
+                              </div>
+                            )}
                           </td>
 
+                          {/* الأستاذ المساعد حسب الحساب المختار */}
                           <td className="p-2 relative">
-                            {(isCustomer || isVendor || isChart) ? (
+                            {line.accountType === 'CUSTOMER' || line.accountType === 'VENDOR' ? (
                               <div className="relative">
                                 <input
                                   type="text"
-                                  placeholder={
-                                    isCustomer ? '🔍 ابحث باسم أو كود العميل...' :
-                                    isVendor ? '🔍 ابحث باسم أو كود المورد...' :
-                                    '🔍 ابحث في حسابات الشجرة (كود أو اسم)...'
-                                  }
-                                  value={isSearchingThisLine ? partySearchText : (line.accountName || '')}
+                                  placeholder={line.accountType === 'CUSTOMER' ? '🔍 اختر العميل...' : '🔍 اختر المورد...'}
+                                  value={isSearchingParty ? partySearchText : line.accountId ? line.accountName : ''}
                                   onFocus={() => {
-                                    setActiveSearchLineIndex(idx)
+                                    setActivePartySearchIdx(idx)
+                                    setActiveChartSearchIdx(null)
                                     setPartySearchText('')
                                   }}
                                   onChange={(e) => setPartySearchText(e.target.value)}
-                                  className="w-full bg-slate-950 border border-slate-700 rounded-xl p-2.5 text-xs text-white font-bold outline-none focus:border-blue-500"
+                                  className="w-full bg-slate-950 border border-blue-500/50 rounded-xl p-2.5 text-xs font-bold text-white outline-none"
                                 />
-
-                                {isSearchingThisLine && (
-                                  <div
-                                    ref={searchDropdownRef}
-                                    className="absolute top-full right-0 left-0 z-50 bg-slate-950 border-2 border-blue-500 rounded-xl shadow-2xl mt-1 max-h-52 overflow-y-auto divide-y divide-slate-800"
-                                  >
-                                    {liveSearchResults.length === 0 ? (
-                                      <div className="p-3 text-center text-xs text-slate-500">لا توجد نتائج مطابقة</div>
-                                    ) : (
-                                      liveSearchResults.map((item) => (
-                                        <div
-                                          key={item.id}
-                                          onClick={() => {
-                                            updateLine(idx, {
-                                              accountId: item.id,
-                                              accountName: `${item.name} (${item.code || item.phone || ''})`
-                                            })
-                                            setActiveSearchLineIndex(null)
-                                          }}
-                                          className="p-2.5 hover:bg-slate-800 cursor-pointer flex justify-between items-center text-xs"
-                                        >
-                                          <span className="font-bold text-white">{item.name}</span>
-                                          <span className="text-slate-400 font-mono text-[11px]">{item.code || item.phone}</span>
-                                        </div>
-                                      ))
-                                    )}
+                                {isSearchingParty && (
+                                  <div className="absolute top-full right-0 left-0 z-50 bg-slate-950 border-2 border-blue-500 rounded-xl shadow-2xl mt-1 max-h-52 overflow-y-auto divide-y divide-slate-800">
+                                    {partySearchResults.map((item) => (
+                                      <div
+                                        key={item.id}
+                                        onClick={() => {
+                                          updateLine(idx, {
+                                            accountId: item.id,
+                                            accountName: `${selectedAcc?.name || ''}: ${item.name}`,
+                                          })
+                                          setActivePartySearchIdx(null)
+                                        }}
+                                        className="p-2.5 hover:bg-slate-800 cursor-pointer flex justify-between text-xs"
+                                      >
+                                        <span className="font-bold text-white">{item.name}</span>
+                                        <span className="text-slate-400 font-mono text-[10px]">{item.code || item.phone}</span>
+                                      </div>
+                                    ))}
                                   </div>
                                 )}
                               </div>
-                            ) : isSafe ? (
+                            ) : line.accountType === 'SAFE' ? (
                               <select
-                                value={line.accountId}
+                                value={line.accountId || ''}
                                 onChange={(e) => {
-                                  const safeObj = prereqs.safes.find(s => s.id === e.target.value)
+                                  const s = prereqs.safes.find((x) => x.id === e.target.value)
                                   updateLine(idx, {
                                     accountId: e.target.value,
-                                    accountName: safeObj ? `خزنة: ${safeObj.name}` : ''
+                                    accountName: s ? `خزنة: ${s.name}` : selectedAcc?.name || '',
                                   })
                                 }}
-                                className="w-full bg-slate-950 border border-slate-700 rounded-xl p-2.5 text-xs text-white font-bold outline-none"
+                                className="w-full bg-slate-950 border border-slate-700 rounded-xl p-2.5 text-xs font-bold text-white outline-none"
                               >
-                                {prereqs.safes.map(s => <option key={s.id} value={s.id}>{s.name}</option>)}
+                                {prereqs.safes.map((s) => (
+                                  <option key={s.id} value={s.id}>{s.name}</option>
+                                ))}
                               </select>
-                            ) : isBank ? (
+                            ) : line.accountType === 'BANK' ? (
                               <select
-                                value={line.accountId}
+                                value={line.accountId || ''}
                                 onChange={(e) => {
-                                  const bankObj = prereqs.banks.find(b => b.id === e.target.value)
+                                  const b = prereqs.banks.find((x) => x.id === e.target.value)
                                   updateLine(idx, {
                                     accountId: e.target.value,
-                                    accountName: bankObj ? `بنك: ${bankObj.bankName}` : ''
+                                    accountName: b ? `بنك: ${b.bankName}` : selectedAcc?.name || '',
                                   })
                                 }}
-                                className="w-full bg-slate-950 border border-slate-700 rounded-xl p-2.5 text-xs text-white font-bold outline-none"
+                                className="w-full bg-slate-950 border border-slate-700 rounded-xl p-2.5 text-xs font-bold text-white outline-none"
                               >
-                                {prereqs.banks.map(b => <option key={b.id} value={b.id}>{b.bankName} - {b.accountNumber}</option>)}
+                                {prereqs.banks.map((b) => (
+                                  <option key={b.id} value={b.id}>{b.bankName} - {b.accountNumber}</option>
+                                ))}
                               </select>
-                            ) : isEmployee ? (
+                            ) : line.accountType === 'EMPLOYEE' ? (
                               <select
-                                value={line.accountId}
+                                value={line.accountId || ''}
                                 onChange={(e) => {
-                                  const empObj = prereqs.employees.find(emp => emp.id === e.target.value)
+                                  const emp = prereqs.employees.find((x) => x.id === e.target.value)
                                   updateLine(idx, {
                                     accountId: e.target.value,
-                                    accountName: empObj ? `موظف: ${empObj.name}` : ''
+                                    accountName: emp ? `موظف: ${emp.name}` : selectedAcc?.name || '',
                                   })
                                 }}
-                                className="w-full bg-slate-950 border border-slate-700 rounded-xl p-2.5 text-xs text-white font-bold outline-none"
+                                className="w-full bg-slate-950 border border-slate-700 rounded-xl p-2.5 text-xs font-bold text-white outline-none"
                               >
-                                {prereqs.employees.map(emp => <option key={emp.id} value={emp.id}>{emp.name}</option>)}
+                                {prereqs.employees.map((emp) => (
+                                  <option key={emp.id} value={emp.id}>{emp.name}</option>
+                                ))}
                               </select>
-                            ) : isOther ? (
+                            ) : line.accountType === 'OTHER_ACCOUNT' ? (
                               <select
-                                value={line.accountId}
+                                value={line.accountId || ''}
                                 onChange={(e) => {
-                                  const accObj = prereqs.otherAccounts.find(a => a.id === e.target.value)
+                                  const oa = prereqs.otherAccounts.find((x) => x.id === e.target.value)
                                   updateLine(idx, {
                                     accountId: e.target.value,
-                                    accountName: accObj ? `${accObj.name} (${accObj.type})` : ''
+                                    accountName: oa ? `${oa.name} (${oa.type})` : selectedAcc?.name || '',
                                   })
                                 }}
-                                className="w-full bg-slate-950 border border-slate-700 rounded-xl p-2.5 text-xs text-white font-bold outline-none"
+                                className="w-full bg-slate-950 border border-slate-700 rounded-xl p-2.5 text-xs font-bold text-white outline-none"
                               >
-                                {prereqs.otherAccounts.map(a => <option key={a.id} value={a.id}>{a.name} ({a.type})</option>)}
+                                {prereqs.otherAccounts.map((oa) => (
+                                  <option key={oa.id} value={oa.id}>{oa.name} ({oa.type})</option>
+                                ))}
                               </select>
                             ) : (
-                              <input
-                                type="text"
-                                placeholder="اسم المصروف أو الإيراد..."
-                                value={line.accountName}
-                                onChange={(e) => updateLine(idx, { accountName: e.target.value })}
-                                className="w-full bg-slate-950 border border-slate-700 rounded-xl p-2.5 text-xs text-white font-bold outline-none"
-                              />
+                              <span className="text-xs text-slate-500 px-2">حساب عام مباشر</span>
                             )}
+                          </td>
+
+                          {/* مركز التكلفة */}
+                          <td className="p-2">
+                            <select
+                              value={line.costCenterId || ''}
+                              onChange={(e) => updateLine(idx, { costCenterId: e.target.value })}
+                              className="w-full bg-slate-950 border border-slate-700 rounded-xl p-2.5 text-xs text-slate-200 outline-none"
+                            >
+                              <option value="">بدون مركز</option>
+                              {prereqs.costCenters.map((cc) => (
+                                <option key={cc.id} value={cc.id}>{cc.name}</option>
+                              ))}
+                            </select>
                           </td>
 
                           <td className="p-2">
@@ -489,7 +573,7 @@ export default function JournalEntriesPage() {
                                 const val = parseFloat(e.target.value) || 0
                                 updateLine(idx, { debit: val, ...(val > 0 && { credit: 0 }) })
                               }}
-                              className="w-full bg-slate-950 border border-emerald-500/50 rounded-xl p-2.5 text-center font-mono font-bold text-emerald-400 text-sm outline-none focus:border-emerald-400"
+                              className="w-full bg-slate-950 border border-emerald-500/50 rounded-xl p-2.5 text-center font-mono font-bold text-emerald-400 text-sm outline-none"
                             />
                           </td>
 
@@ -504,14 +588,14 @@ export default function JournalEntriesPage() {
                                 const val = parseFloat(e.target.value) || 0
                                 updateLine(idx, { credit: val, ...(val > 0 && { debit: 0 }) })
                               }}
-                              className="w-full bg-slate-950 border border-rose-500/50 rounded-xl p-2.5 text-center font-mono font-bold text-rose-400 text-sm outline-none focus:border-rose-400"
+                              className="w-full bg-slate-950 border border-rose-500/50 rounded-xl p-2.5 text-center font-mono font-bold text-rose-400 text-sm outline-none"
                             />
                           </td>
 
                           <td className="p-2">
                             <input
                               type="text"
-                              placeholder="ملاحظات البند..."
+                              placeholder="ملاحظة..."
                               value={line.notes || ''}
                               onChange={(e) => updateLine(idx, { notes: e.target.value })}
                               className="w-full bg-slate-950 border border-slate-700 rounded-xl p-2 text-xs text-slate-300 outline-none"
@@ -519,11 +603,7 @@ export default function JournalEntriesPage() {
                           </td>
 
                           <td className="p-2 text-center">
-                            <button
-                              type="button"
-                              onClick={() => removeLine(idx)}
-                              className="text-red-400 hover:text-red-300 p-1 font-bold text-base"
-                            >
+                            <button type="button" onClick={() => removeLine(idx)} className="text-red-400 hover:text-red-300 font-bold">
                               ✕
                             </button>
                           </td>
@@ -538,142 +618,214 @@ export default function JournalEntriesPage() {
                 <div className="flex items-center gap-6 text-sm">
                   <div>
                     <span className="text-xs text-slate-400 block font-bold">إجمالي المدين:</span>
-                    <span className="text-xl font-black font-mono text-emerald-400">
-                      {totalDebit.toLocaleString()} <small className="text-xs text-slate-400 font-normal">ج.م</small>
-                    </span>
+                    <span className="text-xl font-black font-mono text-emerald-400">{totalDebit.toLocaleString()} ج.م</span>
                   </div>
 
                   <div className="border-r border-slate-800 pr-6">
                     <span className="text-xs text-slate-400 block font-bold">إجمالي الدائن:</span>
-                    <span className="text-xl font-black font-mono text-rose-400">
-                      {totalCredit.toLocaleString()} <small className="text-xs text-slate-400 font-normal">ج.م</small>
-                    </span>
+                    <span className="text-xl font-black font-mono text-rose-400">{totalCredit.toLocaleString()} ج.م</span>
                   </div>
 
                   <div className="border-r border-slate-800 pr-6">
-                    <span className="text-xs text-slate-400 block font-bold">حالة التوازن:</span>
+                    <span className="text-xs text-slate-400 block font-bold">التوازن:</span>
                     {isBalanced ? (
-                      <span className="text-sm font-bold text-emerald-400 bg-emerald-500/10 border border-emerald-500/30 px-3 py-1 rounded-full inline-block">
-                        ✓ القيد متزن تماماً
+                      <span className="text-xs font-bold text-emerald-400 bg-emerald-500/10 border border-emerald-500/30 px-3 py-1 rounded-full">
+                        ✓ متزن تماماً
                       </span>
                     ) : (
-                      <span className="text-sm font-bold text-rose-400 bg-rose-500/10 border border-rose-500/30 px-3 py-1 rounded-full inline-block">
-                        ⚠️ غير متزن (الفرق: {difference.toLocaleString()} ج.م)
+                      <span className="text-xs font-bold text-rose-400 bg-rose-500/10 border border-rose-500/30 px-3 py-1 rounded-full">
+                        ⚠️ فرق: {difference.toLocaleString()} ج.م
                       </span>
                     )}
                   </div>
                 </div>
 
-                <div>
+                <div className="flex gap-2">
                   <button
-                    type="submit"
+                    type="button"
                     disabled={!isBalanced || isSubmitting}
-                    className="bg-amber-600 hover:bg-amber-500 disabled:bg-slate-700 disabled:opacity-40 disabled:cursor-not-allowed text-white px-8 py-3.5 rounded-xl font-black text-sm shadow-xl transition flex items-center gap-2"
+                    onClick={() => handleSaveEntry('DRAFT')}
+                    className="bg-slate-700 hover:bg-slate-600 disabled:opacity-40 text-white px-5 py-3 rounded-xl font-bold text-xs transition"
                   >
-                    <span>{isSubmitting ? 'جاري الترحيل...' : '💾 ترحيل وحفظ قيد اليومية'}</span>
+                    📝 حفظ كمسودة
+                  </button>
+
+                  <button
+                    type="button"
+                    disabled={!isBalanced || isSubmitting}
+                    onClick={() => handleSaveEntry('POSTED')}
+                    className="bg-amber-600 hover:bg-amber-500 disabled:bg-slate-700 disabled:opacity-40 text-white px-7 py-3 rounded-xl font-black text-sm shadow-xl transition"
+                  >
+                    {isSubmitting ? 'جاري الترحيل...' : '💾 اعتماد وترحيل القيد'}
                   </button>
                 </div>
-              </div>
-
-            </div>
-
-          </form>
-        )}
-
-        {/* سجل القيود المرحلة المعروض في الصورة مع زر الحذف المضاف */}
-        {activeTab === 'ENTRIES_LOG' && (
-          <div className="space-y-4">
-            <div className="bg-slate-800 border border-slate-700 rounded-2xl shadow-xl overflow-hidden">
-              <div className="p-4 bg-slate-900 border-b border-slate-700 flex justify-between items-center">
-                <h3 className="font-bold text-white text-base">سجل قيود اليومية العامة المرحلة</h3>
-                <span className="text-xs text-slate-400 font-mono">إجمالي القيود: {entries.length} قيد</span>
-              </div>
-
-              <div className="divide-y divide-slate-700/60">
-                {entries.length === 0 ? (
-                  <div className="p-12 text-center text-slate-400 font-bold">
-                    لا توجد قيود يومية مسجلة بعد.
-                  </div>
-                ) : (
-                  entries.map((entry) => (
-                    <div key={entry.id} className="p-5 hover:bg-slate-800/40 transition space-y-3">
-                      
-                      <div className="flex flex-wrap justify-between items-center gap-2 border-b border-slate-800 pb-2">
-                        <div className="flex items-center gap-3">
-                          <span className="font-mono font-black text-base text-amber-400 bg-amber-500/10 px-2.5 py-1 rounded-lg border border-amber-500/30">
-                            قيد #{entry.entryNo}
-                          </span>
-                          <span className="font-bold text-white text-base">{entry.description}</span>
-                        </div>
-
-                        <div className="flex items-center gap-3 text-xs font-mono">
-                          <span className="text-slate-400">التاريخ: {new Date(entry.date).toLocaleDateString('ar-EG')}</span>
-                          <span className="text-emerald-400 font-black text-sm">الإجمالي: {Number(entry.totalAmount).toLocaleString()} ج.م</span>
-                          
-                          <button
-                            type="button"
-                            onClick={() => setSelectedEntryToPrint(entry)}
-                            className="bg-slate-700 hover:bg-slate-600 text-white px-2.5 py-1.5 rounded-lg font-bold flex items-center gap-1 transition"
-                            title="عرض وطباعة سند القيد"
-                          >
-                            <span>عرض وطباعة</span>
-                            <span>🖨️</span>
-                          </button>
-
-                          {/* زر حذف القيد المضاف حديثاً */}
-                          <button
-                            type="button"
-                            disabled={deletingId === entry.id}
-                            onClick={() => handleDeleteEntry(entry.id, entry.entryNo)}
-                            className="bg-red-600/20 hover:bg-red-600 text-red-300 hover:text-white border border-red-500/40 px-2.5 py-1.5 rounded-lg font-bold transition flex items-center gap-1 disabled:opacity-50"
-                            title="حذف هذا القيد نهائياً وعكس أثره المالي"
-                          >
-                            <span>{deletingId === entry.id ? 'جاري الحذف...' : 'حذف'}</span>
-                            <span>🗑️</span>
-                          </button>
-                        </div>
-                      </div>
-
-                      <div className="overflow-x-auto">
-                        <table className="w-full text-right text-xs">
-                          <thead className="text-slate-400">
-                            <tr>
-                              <th className="p-1.5">الحساب</th>
-                              <th className="p-1.5 text-center w-28 text-emerald-400">مدين (منه)</th>
-                              <th className="p-1.5 text-center w-28 text-rose-400">دائن (له)</th>
-                              <th className="p-1.5">البيان</th>
-                            </tr>
-                          </thead>
-                          <tbody className="divide-y divide-slate-800/60 font-mono">
-                            {entry.lines?.map((l: any, lIdx: number) => (
-                              <tr key={lIdx}>
-                                <td className="p-1.5 text-slate-200 font-sans font-bold">
-                                  {l.debit > 0 ? 'من حـ/ ' : 'إلى حـ/ '} {l.accountName}
-                                </td>
-                                <td className="p-1.5 text-center font-bold text-emerald-400">
-                                  {l.debit > 0 ? Number(l.debit).toLocaleString() : '-'}
-                                </td>
-                                <td className="p-1.5 text-center font-bold text-rose-400">
-                                  {l.credit > 0 ? Number(l.credit).toLocaleString() : '-'}
-                                </td>
-                                <td className="p-1.5 text-slate-400 font-sans">{l.notes || '-'}</td>
-                              </tr>
-                            ))}
-                          </tbody>
-                        </table>
-                      </div>
-
-                    </div>
-                  ))
-                )}
               </div>
             </div>
           </div>
         )}
 
+        {activeTab === 'ENTRIES_LOG' && (
+          <div className="space-y-4">
+            <div className="bg-slate-800 border border-slate-700 p-4 rounded-2xl flex flex-col md:flex-row justify-between items-center gap-3">
+              <div className="flex gap-1.5 flex-wrap">
+                {(['ALL', 'POSTED', 'DRAFT', 'REVERSED'] as const).map((st) => (
+                  <button
+                    key={st}
+                    onClick={() => setStatusFilter(st)}
+                    className={`px-3 py-1.5 rounded-xl text-xs font-bold transition ${
+                      statusFilter === st ? 'bg-blue-600 text-white' : 'bg-slate-900 text-slate-400 hover:bg-slate-700'
+                    }`}
+                  >
+                    {st === 'ALL' ? 'الكل' : st === 'POSTED' ? '✅ مرحّل' : st === 'DRAFT' ? '📝 مسودة' : '🔄 معكوس'}
+                  </button>
+                ))}
+              </div>
+
+              <input
+                type="text"
+                placeholder="🔍 بحث برقم القيد أو المرجع أو الحساب أو البيان..."
+                value={logSearch}
+                onChange={(e) => setLogSearch(e.target.value)}
+                className="w-full md:w-80 bg-slate-950 border border-slate-700 rounded-xl p-2.5 text-xs font-bold text-white outline-none focus:border-blue-500"
+              />
+            </div>
+
+            <div className="bg-slate-800 border border-slate-700 rounded-2xl shadow-xl overflow-hidden">
+              <div className="divide-y divide-slate-700/60">
+                {loading ? (
+                  <div className="p-12 text-center text-slate-400 font-bold">جاري تحميل القيود...</div>
+                ) : filteredEntries.length === 0 ? (
+                  <div className="p-12 text-center text-slate-400 font-bold">لا توجد قيود مطابقة للبحث.</div>
+                ) : (
+                  filteredEntries.map((entry) => {
+                    const isManual = entry.sourceType === 'MANUAL'
+                    const isDraft = entry.status === 'DRAFT'
+                    const isPosted = entry.status === 'POSTED'
+
+                    return (
+                      <div key={entry.id} className="p-5 hover:bg-slate-800/40 transition space-y-3">
+                        <div className="flex flex-wrap justify-between items-center gap-2 border-b border-slate-800 pb-2">
+                          <div className="flex flex-wrap items-center gap-2">
+                            <span className="font-mono font-black text-sm text-amber-400 bg-amber-500/10 px-2.5 py-1 rounded-lg border border-amber-500/30">
+                              قيد #{entry.entryNo}
+                            </span>
+
+                            <span
+                              className={`text-[11px] font-bold px-2 py-0.5 rounded-full ${
+                                entry.status === 'POSTED'
+                                  ? 'bg-emerald-500/20 text-emerald-300 border border-emerald-500/30'
+                                  : entry.status === 'DRAFT'
+                                  ? 'bg-amber-500/20 text-amber-300 border border-amber-500/30'
+                                  : 'bg-rose-500/20 text-rose-300 border border-rose-500/30'
+                              }`}
+                            >
+                              {entry.status === 'POSTED' ? 'مرحل' : entry.status === 'DRAFT' ? 'مسودة' : 'معكوس'}
+                            </span>
+
+                            <span className="text-[11px] bg-slate-900 text-slate-300 border border-slate-700 px-2 py-0.5 rounded-full font-bold">
+                              {SOURCE_LABELS[entry.sourceType] || entry.sourceType}
+                            </span>
+
+                            {entry.reference && (
+                              <span className="text-[11px] font-mono text-cyan-400">[{entry.reference}]</span>
+                            )}
+
+                            <span className="font-bold text-white text-base">{entry.description}</span>
+                          </div>
+
+                          <div className="flex flex-wrap items-center gap-2 text-xs font-mono">
+                            <span className="text-slate-400">{new Date(entry.date).toLocaleDateString('ar-EG')}</span>
+                            <span className="text-emerald-400 font-black text-sm">
+                              {Number(entry.totalAmount).toLocaleString()} ج.م
+                            </span>
+
+                            <button
+                              type="button"
+                              onClick={() => setSelectedEntryToPrint(entry)}
+                              className="bg-slate-700 hover:bg-slate-600 text-white px-2.5 py-1.5 rounded-lg font-bold transition"
+                            >
+                              🖨️
+                            </button>
+
+                            {isDraft && (
+                              <>
+                                <button
+                                  type="button"
+                                  disabled={busyId === entry.id}
+                                  onClick={() => handlePostDraft(entry.id, entry.entryNo)}
+                                  className="bg-emerald-600 hover:bg-emerald-500 text-white px-2.5 py-1.5 rounded-lg font-bold transition"
+                                >
+                                  ترحيل ✅
+                                </button>
+                                <button
+                                  type="button"
+                                  disabled={busyId === entry.id}
+                                  onClick={() => handleDeleteDraft(entry.id, entry.entryNo)}
+                                  className="bg-red-600/20 hover:bg-red-600 text-red-300 hover:text-white border border-red-500/40 px-2.5 py-1.5 rounded-lg font-bold transition"
+                                >
+                                  حذف 🗑️
+                                </button>
+                              </>
+                            )}
+
+                            {isPosted && isManual && (
+                              <button
+                                type="button"
+                                disabled={busyId === entry.id}
+                                onClick={() => handleReverseEntry(entry.id, entry.entryNo)}
+                                className="bg-rose-600/20 hover:bg-rose-600 text-rose-300 hover:text-white border border-rose-500/40 px-2.5 py-1.5 rounded-lg font-bold transition"
+                                title="إنشاء قيد عكسي لإلغاء هذا القيد"
+                              >
+                                🔄 عكس القيد
+                              </button>
+                            )}
+                          </div>
+                        </div>
+
+                        <div className="overflow-x-auto">
+                          <table className="w-full text-right text-xs">
+                            <thead className="text-slate-400">
+                              <tr>
+                                <th className="p-1.5 w-24">الكود</th>
+                                <th className="p-1.5">الحساب والطرف</th>
+                                <th className="p-1.5 w-36">مركز التكلفة</th>
+                                <th className="p-1.5 text-center w-28 text-emerald-400">مدين</th>
+                                <th className="p-1.5 text-center w-28 text-rose-400">دائن</th>
+                                <th className="p-1.5">البيان</th>
+                              </tr>
+                            </thead>
+                            <tbody className="divide-y divide-slate-800/60 font-mono">
+                              {entry.lines?.map((l: any, lIdx: number) => (
+                                <tr key={lIdx}>
+                                  <td className="p-1.5 text-amber-400 font-bold">{l.chartAccount?.code || '-'}</td>
+                                  <td className="p-1.5 text-slate-200 font-sans font-bold">
+                                    {l.debit > 0 ? 'من حـ/ ' : 'إلى حـ/ '} {l.accountName}
+                                  </td>
+                                  <td className="p-1.5 text-purple-300 font-sans text-[11px]">
+                                    {l.costCenter?.name || '-'}
+                                  </td>
+                                  <td className="p-1.5 text-center font-bold text-emerald-400">
+                                    {l.debit > 0 ? Number(l.debit).toLocaleString() : '-'}
+                                  </td>
+                                  <td className="p-1.5 text-center font-bold text-rose-400">
+                                    {l.credit > 0 ? Number(l.credit).toLocaleString() : '-'}
+                                  </td>
+                                  <td className="p-1.5 text-slate-400 font-sans">{l.notes || '-'}</td>
+                                </tr>
+                              ))}
+                            </tbody>
+                          </table>
+                        </div>
+                      </div>
+                    )
+                  })
+                )}
+              </div>
+            </div>
+          </div>
+        )}
       </div>
 
-      {/* نافذة عرض وطباعة سند القيد */}
       {selectedEntryToPrint && (
         <div className="fixed inset-0 z-50 bg-black/80 backdrop-blur-sm flex items-center justify-center p-4">
           <div className="bg-slate-900 border border-slate-700 w-full max-w-2xl rounded-3xl p-6 shadow-2xl space-y-4">
@@ -685,12 +837,14 @@ export default function JournalEntriesPage() {
             <div className="bg-slate-950 p-4 rounded-xl space-y-1 text-xs">
               <div>البيان: <b className="text-white">{selectedEntryToPrint.description}</b></div>
               <div>التاريخ: <b className="text-slate-300 font-mono">{new Date(selectedEntryToPrint.date).toLocaleDateString('ar-EG')}</b></div>
+              <div>المصدر: <b className="text-amber-400">{SOURCE_LABELS[selectedEntryToPrint.sourceType] || selectedEntryToPrint.sourceType}</b></div>
               <div>المسؤول: <b className="text-slate-300">{selectedEntryToPrint.userName || 'المحاسب'}</b></div>
             </div>
 
             <table className="w-full text-right text-xs">
               <thead className="bg-slate-950 text-slate-300 border-b border-slate-800">
                 <tr>
+                  <th className="p-2">كود</th>
                   <th className="p-2">طرف الحساب</th>
                   <th className="p-2 text-center w-28">مدين</th>
                   <th className="p-2 text-center w-28">دائن</th>
@@ -699,6 +853,7 @@ export default function JournalEntriesPage() {
               <tbody className="divide-y divide-slate-800 font-mono">
                 {selectedEntryToPrint.lines?.map((l: any, i: number) => (
                   <tr key={i}>
+                    <td className="p-2 text-amber-400">{l.chartAccount?.code || '-'}</td>
                     <td className="p-2 text-slate-200 font-sans">{l.debit > 0 ? 'من حـ/ ' : 'إلى حـ/ '} {l.accountName}</td>
                     <td className="p-2 text-center font-bold text-emerald-400">{l.debit > 0 ? Number(l.debit).toLocaleString() : '-'}</td>
                     <td className="p-2 text-center font-bold text-rose-400">{l.credit > 0 ? Number(l.credit).toLocaleString() : '-'}</td>
@@ -714,7 +869,6 @@ export default function JournalEntriesPage() {
           </div>
         </div>
       )}
-
     </div>
   )
 }

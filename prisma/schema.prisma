@@ -12,9 +12,9 @@ datasource db {
 // ==================== Enums ====================
 
 enum ReturnType {
-  FULL        
-  PARTIAL     
-  EXCHANGE    
+  FULL
+  PARTIAL
+  EXCHANGE
 }
 
 enum ReturnStatus {
@@ -26,105 +26,105 @@ enum ReturnStatus {
 // ==================== Models ====================
 
 model User {
-  id                  String                @id @default(cuid())
-  code                String                @unique
-  name                String
-  password            String
-  role                String                @default("EMPLOYEE")
-  orders              Order[]
-  payments            Payment[]
-  returns             ReturnOrder[]
-  createdAt           DateTime              @default(now())
-  
-  vendorTransactions  VendorTransaction[]
+  id                   String                @id @default(cuid())
+  code                 String                @unique
+  name                 String
+  password             String
+  role                 String                @default("EMPLOYEE")
+  orders               Order[]
+  payments             Payment[]
+  returns              ReturnOrder[]
+  createdAt            DateTime              @default(now())
+
+  vendorTransactions   VendorTransaction[]
   employeeTransactions EmployeeTransaction[]
-  purchaseInvoices    PurchaseInvoice[]
-  inventoryAudits     InventoryAudit[]
-  checks              Check[]
-  accountTransactions AccountTransaction[]
-  fixedAssets         FixedAsset[]
-  journalEntries      JournalEntry[]
-  stockTransfers      StockTransfer[]
+  purchaseInvoices     PurchaseInvoice[]
+  inventoryAudits      InventoryAudit[]
+  checks               Check[]
+  accountTransactions  AccountTransaction[]
+  fixedAssets          FixedAsset[]
+  journalEntries       JournalEntry[]
+  stockTransfers       StockTransfer[]
 }
 
 model Customer {
-  id        String    @id @default(cuid())
-  code      String    @unique
-  name      String
-  phone     String?
-  phone2    String?
-  address   String?
-  source    String    @default("ADMIN")
-  orders    Order[]
-  payments  Payment[]
-  checks    Check[]
+  id       String    @id @default(cuid())
+  code     String    @unique
+  name     String
+  phone    String?
+  phone2   String?
+  address  String?
+  source   String    @default("ADMIN")
+  orders   Order[]
+  payments Payment[]
+  checks   Check[]
 }
 
 model Vendor {
-  id          String   @id @default(cuid())
-  name        String
-  code        String   @unique
-  phone       String?
-  phone2      String?
-  address     String?
-  notes       String?
-  source      String   @default("MANUAL")
-  
-  products         Product[]
-  payments         Payment[]
-  transactions     VendorTransaction[]
-  purchaseInvoices PurchaseInvoice[]
-  checks           Check[]
+  id                  String               @id @default(cuid())
+  name                String
+  code                String               @unique
+  phone               String?
+  phone2              String?
+  address             String?
+  notes               String?
+  source              String               @default("MANUAL")
+
+  products            Product[]
+  payments            Payment[]
+  transactions        VendorTransaction[]
+  purchaseInvoices    PurchaseInvoice[]
+  checks              Check[]
   accountTransactions AccountTransaction[]
-  fixedAssets      FixedAsset[]
-  
-  createdAt   DateTime @default(now())
-  updatedAt   DateTime @updatedAt
+  fixedAssets         FixedAsset[]
+
+  createdAt           DateTime             @default(now())
+  updatedAt           DateTime             @updatedAt
 }
 
 model VendorTransaction {
   id          String   @id @default(cuid())
   vendorId    String
   vendor      Vendor   @relation(fields: [vendorId], references: [id])
-  
-  type        String   
+
+  type        String
   amount      Float
   description String?
-  reference   String?  
-  
+  reference   String?
+
   productId   String?
   product     Product? @relation(fields: [productId], references: [id])
   quantity    Int?
-  
+
   userId      String
   user        User     @relation(fields: [userId], references: [id])
-  
+
   createdAt   DateTime @default(now())
 }
 
 model Product {
-  id               String      @id @default(cuid())
-  modelNo          String
-  description      String?
-  vendor           String?
-  color            String
-  stockQty         Int         @default(0)
-  currentStock     Int         @default(0)
-  price            Float
-  cost             Float       @default(0.0)
-  discount         Float       @default(0.0)
-  status           String      @default("OPEN") 
+  id                   String                @id @default(cuid())
+  modelNo              String
+  description          String?
+  vendor               String?
+  color                String
+  stockQty             Int                   @default(0)
+  currentStock         Int                   @default(0)
+  price                Float
+  cost                 Float                 @default(0.0)
+  discount             Float                 @default(0.0)
+  status               String                @default("OPEN")
 
-  isStockAlertRead Boolean     @default(false)
+  isStockAlertRead     Boolean               @default(false)
 
-  orderItems       OrderItem[]
-  syncRecords      SyncRecord[]
-  returnItems      ReturnItem[] @relation("ReturnProduct")
-  exchangedItems   ReturnItem[] @relation("ExchangedProduct")
+  orderItems           OrderItem[]
+  syncRecords          SyncRecord[]
+  returnItems          ReturnItem[]          @relation("ReturnProduct")
+  exchangedItems       ReturnItem[]          @relation("ExchangedProduct")
 
-  vendorId         String?
-  vendorRef        Vendor?     @relation(fields: [vendorId], references: [id])
-  vendorTransactions VendorTransaction[]
+  vendorId             String?
+  vendorRef            Vendor?               @relation(fields: [vendorId], references: [id])
+  vendorTransactions   VendorTransaction[]
   purchaseInvoiceItems PurchaseInvoiceItem[]
   inventoryAuditItems  InventoryAuditItem[]
   warehouseStocks      WarehouseStock[]
@@ -134,168 +134,171 @@ model Product {
 }
 
 model Safe {
-  id                  String                @id @default(cuid())
-  name                String
-  orders              Order[]
-  payments            Payment[]             @relation("SourceSafe")
-  incomingTransfers   Payment[]             @relation("TargetSafe")
-  returns             ReturnOrder[]
-  purchaseInvoices    PurchaseInvoice[]
-  collectedChecks     Check[]               @relation("SafeCollectedChecks")
-  accountTransactions AccountTransaction[]
-  fixedAssets         FixedAsset[]
-  createdAt           DateTime              @default(now())
-  
+  id                   String                @id @default(cuid())
+  name                 String
+  chartAccountId       String?
+  chartAccount         ChartAccount?         @relation(fields: [chartAccountId], references: [id])
+
+  orders               Order[]
+  payments             Payment[]             @relation("SourceSafe")
+  incomingTransfers    Payment[]             @relation("TargetSafe")
+  returns              ReturnOrder[]
+  purchaseInvoices     PurchaseInvoice[]
+  collectedChecks      Check[]               @relation("SafeCollectedChecks")
+  accountTransactions  AccountTransaction[]
+  fixedAssets          FixedAsset[]
+  createdAt            DateTime              @default(now())
+
   employeeTransactions EmployeeTransaction[]
 }
 
 model Order {
-  id          String      @id @default(cuid())
-  orderNo     Int         @default(autoincrement())
-  createdAt   DateTime    @default(now())
+  id                 String        @id @default(cuid())
+  orderNo            Int           @default(autoincrement())
+  createdAt          DateTime      @default(now())
 
-  deposit     Float       @default(0.0)
-  currency    String      @default("EGP")
-  discount    Float       @default(0.0) 
+  deposit            Float         @default(0.0)
+  currency           String        @default("EGP")
+  discount           Float         @default(0.0)
 
-  totalAmount Float
-  userId      String
-  user        User        @relation(fields: [userId], references: [id])
-  customerId  String
-  customer    Customer    @relation(fields: [customerId], references: [id])
-  safeId      String?
-  safe        Safe?       @relation(fields: [safeId], references: [id])
+  totalAmount        Float
+  userId             String
+  user               User          @relation(fields: [userId], references: [id])
+  customerId         String
+  customer           Customer      @relation(fields: [customerId], references: [id])
+  safeId             String?
+  safe               Safe?         @relation(fields: [safeId], references: [id])
 
   // ربط الأوردر بمخزن الصرف
-  warehouseId String?
-  warehouse   Warehouse?  @relation(fields: [warehouseId], references: [id])
+  warehouseId        String?
+  warehouse          Warehouse?    @relation(fields: [warehouseId], references: [id])
 
-  items       OrderItem[]
-  notes       String?
+  items              OrderItem[]
+  notes              String?
 
-  originalReturns ReturnOrder[] @relation("OriginalOrderReturns")
+  originalReturns    ReturnOrder[] @relation("OriginalOrderReturns")
   exchangeFromReturn ReturnOrder[] @relation("ExchangeNewOrder")
 }
 
 model OrderItem {
-  id              String  @id @default(cuid())
+  id              String           @id @default(cuid())
   orderId         String
-  order           Order   @relation(fields: [orderId], references: [id])
+  order           Order            @relation(fields: [orderId], references: [id])
   productId       String
-  product         Product @relation(fields: [productId], references: [id])
-  quantity        Int     
-  fulfilledQty    Int     @default(0) 
+  product         Product          @relation(fields: [productId], references: [id])
+  quantity        Int
+  fulfilledQty    Int              @default(0)
   price           Float
-  discountPercent Int     @default(0)
-  isPostponed     Boolean @default(false)
+  discountPercent Int              @default(0)
+  isPostponed     Boolean          @default(false)
 
   logs            FulfillmentLog[]
   returnItems     ReturnItem[]
 }
 
 model FulfillmentLog {
-  id          String   @id @default(cuid())
+  id          String    @id @default(cuid())
   orderItemId String
   orderItem   OrderItem @relation(fields: [orderItemId], references: [id])
-  quantity    Int       
-  batchId     String    
+  quantity    Int
+  batchId     String
   createdAt   DateTime  @default(now())
 }
 
 model Payment {
-  id           String   @id @default(cuid())
-  receiptNo    Int      @default(autoincrement())
-  createdAt    DateTime @default(now())
+  id           String    @id @default(cuid())
+  receiptNo    Int       @default(autoincrement())
+  createdAt    DateTime  @default(now())
   amount       Float
-  currency     String   @default("EGP") 
+  currency     String    @default("EGP")
 
-  type         String   @default("IN")
-  description  String?  
+  type         String    @default("IN")
+  description  String?
 
-  customerId   String?  
+  customerId   String?
   customer     Customer? @relation(fields: [customerId], references: [id])
 
   userId       String
-  user         User     @relation(fields: [userId], references: [id])
+  user         User      @relation(fields: [userId], references: [id])
 
-  safeId       String?   
-  safe         Safe?    @relation("SourceSafe", fields: [safeId], references: [id])
+  safeId       String?
+  safe         Safe?     @relation("SourceSafe", fields: [safeId], references: [id])
 
-  targetSafeId String?  
-  targetSafe   Safe?    @relation("TargetSafe", fields: [targetSafeId], references: [id])
-  
+  targetSafeId String?
+  targetSafe   Safe?     @relation("TargetSafe", fields: [targetSafeId], references: [id])
+
   vendorId     String?
-  vendor       Vendor?  @relation(fields: [vendorId], references: [id])
+  vendor       Vendor?   @relation(fields: [vendorId], references: [id])
 
   checkRefId   String?
 }
 
 model ReturnOrder {
-  id                String        @id @default(cuid())
-  returnNo          Int           @default(autoincrement())
-  originalOrderId   String
-  originalOrder     Order         @relation("OriginalOrderReturns", fields: [originalOrderId], references: [id])
-  
-  type              ReturnType
-  reason            String?
-  date              DateTime      @default(now())
-  
-  items             ReturnItem[]
-  
-  totalRefund       Float         @default(0)
-  depositRefunded   Float         @default(0)
-  exchangeAmount    Float         @default(0)
-  
-  refundMethod      String        @default("CASH")
-  safeId            String?
-  safe              Safe?         @relation(fields: [safeId], references: [id])
+  id              String       @id @default(cuid())
+  returnNo        Int          @default(autoincrement())
+  originalOrderId String
+  originalOrder   Order        @relation("OriginalOrderReturns", fields: [originalOrderId], references: [id])
+
+  type            ReturnType
+  reason          String?
+  date            DateTime     @default(now())
+
+  items           ReturnItem[]
+
+  totalRefund     Float        @default(0)
+  depositRefunded Float        @default(0)
+  exchangeAmount  Float        @default(0)
+
+  refundMethod    String       @default("CASH")
+  safeId          String?
+  safe            Safe?        @relation(fields: [safeId], references: [id])
 
   // ربط المرتجع بالمخزن المستلم
-  warehouseId       String?
-  warehouse         Warehouse?    @relation(fields: [warehouseId], references: [id])
-  
-  newOrderId        String?
-  newOrder          Order?        @relation("ExchangeNewOrder", fields: [newOrderId], references: [id])
-  
-  status            ReturnStatus  @default(COMPLETED)
-  
-  userId            String
-  user              User          @relation(fields: [userId], references: [id])
-  
-  notes             String?
-  createdAt         DateTime      @default(now())
+  warehouseId     String?
+  warehouse       Warehouse?   @relation(fields: [warehouseId], references: [id])
+
+  newOrderId      String?
+  newOrder        Order?       @relation("ExchangeNewOrder", fields: [newOrderId], references: [id])
+
+  status          ReturnStatus @default(COMPLETED)
+
+  userId          String
+  user            User         @relation(fields: [userId], references: [id])
+
+  notes           String?
+  createdAt       DateTime     @default(now())
 }
 
 model ReturnItem {
-  id                  String        @id @default(cuid())
-  returnOrderId       String
-  returnOrder         ReturnOrder   @relation(fields: [returnOrderId], references: [id], onDelete: Cascade)
-  
-  orderItemId         String
-  orderItem           OrderItem     @relation(fields: [orderItemId], references: [id])
-  productId           String
-  product             Product       @relation("ReturnProduct", fields: [productId], references: [id])
-  quantity            Int
-  unitPrice           Float
-  refundAmount        Float
-  
-  exchangedProductId  String?
-  exchangedProduct    Product?      @relation("ExchangedProduct", fields: [exchangedProductId], references: [id])
-  exchangedQty        Int           @default(0)
-  exchangedPrice      Float         @default(0)
+  id                 String      @id @default(cuid())
+  returnOrderId      String
+  returnOrder        ReturnOrder @relation(fields: [returnOrderId], references: [id], onDelete: Cascade)
+
+  orderItemId        String
+  orderItem          OrderItem   @relation(fields: [orderItemId], references: [id])
+  productId          String
+  product            Product     @relation("ReturnProduct", fields: [productId], references: [id])
+  quantity           Int
+  unitPrice          Float
+  refundAmount       Float
+
+  exchangedProductId String?
+  exchangedProduct   Product?    @relation("ExchangedProduct", fields: [exchangedProductId], references: [id])
+  exchangedQty       Int         @default(0)
+  exchangedPrice     Float       @default(0)
 }
 
 model WarehouseReceipt {
-  uniqueid String   @id             
-  date     DateTime                 
-  empName  String                   
-  modelNo  String                   
-  most     Int                      
+  uniqueid            String               @id
+  date                DateTime
+  empName             String
+  modelNo             String
+  most                Int
 
   warehouseSyncRecord WarehouseSyncRecord?
 
-  @@index([modelNo])                
-  @@index([date])                   
+  @@index([modelNo])
+  @@index([date])
 }
 
 model Settings {
@@ -307,88 +310,88 @@ model Settings {
 }
 
 model Job {
-  id           String    @id @default(cuid())
-  name         String
-  createdAt    DateTime  @default(now())
-  updatedAt    DateTime  @updatedAt
-  completedAt  DateTime?
-  type         String
-  status       String    @default("PENDING")
-  progress     Int       @default(0)
-  logs         String?
-  payload      Json?
-  result       Json?
+  id          String    @id @default(cuid())
+  name        String
+  createdAt   DateTime  @default(now())
+  updatedAt   DateTime  @updatedAt
+  completedAt DateTime?
+  type        String
+  status      String    @default("PENDING")
+  progress    Int       @default(0)
+  logs        String?
+  payload     Json?
+  result      Json?
 
   @@index([type, status])
 }
 
 model SyncOperation {
-  id          String       @id @default(cuid())
-  createdAt   DateTime     @default(now())
-  startDate   DateTime
-  itemsCount  Int          @default(0)
-  status      String       @default("COMPLETED")
-  records     SyncRecord[]
+  id         String       @id @default(cuid())
+  createdAt  DateTime     @default(now())
+  startDate  DateTime
+  itemsCount Int          @default(0)
+  status     String       @default("COMPLETED")
+  records    SyncRecord[]
 }
 
 model SyncRecord {
-  id               String        @id @default(cuid())
-  syncOperationId  String
-  operation        SyncOperation @relation(fields: [syncOperationId], references: [id], onDelete: Cascade)
-  
-  productId        String
-  product          Product       @relation(fields: [productId], references: [id])
-  
-  quantityAdded    Int
-  uniqueKey        String        @unique
+  id              String        @id @default(cuid())
+  syncOperationId String
+  operation       SyncOperation @relation(fields: [syncOperationId], references: [id], onDelete: Cascade)
+
+  productId       String
+  product         Product       @relation(fields: [productId], references: [id])
+
+  quantityAdded   Int
+  uniqueKey       String        @unique
 
   @@index([syncOperationId])
 }
 
 model WarehouseSyncOperation {
-  id          String       @id @default(cuid())
-  createdAt   DateTime     @default(now())
-  startDate   DateTime
-  itemsCount  Int          @default(0)
-  records     WarehouseSyncRecord[]
+  id         String                @id @default(cuid())
+  createdAt  DateTime              @default(now())
+  startDate  DateTime
+  itemsCount Int                   @default(0)
+  records    WarehouseSyncRecord[]
 }
 
 model WarehouseSyncRecord {
-  id                String                 @id @default(cuid())
-  syncOperationId   String
-  operation         WarehouseSyncOperation @relation(fields: [syncOperationId], references: [id], onDelete: Cascade)
-  
-  warehouseReceiptId String                @unique
-  receipt           WarehouseReceipt       @relation(fields: [warehouseReceiptId], references: [uniqueid])
+  id                 String                 @id @default(cuid())
+  syncOperationId    String
+  operation          WarehouseSyncOperation @relation(fields: [syncOperationId], references: [id], onDelete: Cascade)
+
+  warehouseReceiptId String                 @unique
+  receipt            WarehouseReceipt       @relation(fields: [warehouseReceiptId], references: [uniqueid])
 
   @@index([syncOperationId])
 }
 
 model Employee {
-  id            String   @id @default(cuid())
-  name          String   @unique
+  id            String                @id @default(cuid())
+  name          String                @unique
   phone         String?
-  defaultSalary Float    @default(0)
-  createdAt     DateTime @default(now())
-  updatedAt     DateTime @updatedAt
+  defaultSalary Float                 @default(0)
+  createdAt     DateTime              @default(now())
+  updatedAt     DateTime              @updatedAt
 
-  transactions EmployeeTransaction[]
+  transactions  EmployeeTransaction[]
 }
 
 model EmployeeTransaction {
-  id          String    @id @default(cuid())
-  employeeId  String
-  employee    Employee  @relation(fields: [employeeId], references: [id], onDelete: Cascade)
-  
-  amount      Float
-  description String
+  id              String   @id @default(cuid())
+  employeeId      String
+  employee        Employee @relation(fields: [employeeId], references: [id], onDelete: Cascade)
 
-  safeId      String?
-  safe        Safe?     @relation(fields: [safeId], references: [id])
+  amount          Float
+  description     String
 
-  createdById String
-  createdBy   User      @relation(fields: [createdById], references: [id])
-  
+  safeId          String?
+  safe            Safe?    @relation(fields: [safeId], references: [id])
+
+  createdById     String
+  createdBy       User     @relation(fields: [createdById], references: [id])
+
   transactionDate DateTime @default(now())
   createdAt       DateTime @default(now())
 }
@@ -401,7 +404,7 @@ model PurchaseInvoice {
   date          DateTime              @default(now())
   totalAmount   Float                 @default(0)
   notes         String?
-  
+
   vendorId      String
   vendor        Vendor                @relation(fields: [vendorId], references: [id])
 
@@ -441,23 +444,23 @@ model PurchaseInvoiceItem {
 }
 
 model InventoryAudit {
-  id             String               @id @default(cuid())
-  auditNo        Int                  @default(autoincrement())
-  title          String?
-  notes          String?
-  status         String               @default("PENDING")
+  id           String               @id @default(cuid())
+  auditNo      Int                  @default(autoincrement())
+  title        String?
+  notes        String?
+  status       String               @default("PENDING")
 
-  warehouseId    String?
-  warehouse      Warehouse?           @relation(fields: [warehouseId], references: [id])
-  
-  userId         String
-  user           User                 @relation(fields: [userId], references: [id])
+  warehouseId  String?
+  warehouse    Warehouse?           @relation(fields: [warehouseId], references: [id])
 
-  items          InventoryAuditItem[]
+  userId       String
+  user         User                 @relation(fields: [userId], references: [id])
 
-  reconciledAt   DateTime?
-  createdAt      DateTime             @default(now())
-  updatedAt      DateTime             @updatedAt
+  items        InventoryAuditItem[]
+
+  reconciledAt DateTime?
+  createdAt    DateTime             @default(now())
+  updatedAt    DateTime             @updatedAt
 
   @@index([auditNo])
   @@index([status])
@@ -465,77 +468,80 @@ model InventoryAudit {
 }
 
 model InventoryAuditItem {
-  id             String         @id @default(cuid())
-  auditId        String
-  audit          InventoryAudit @relation(fields: [auditId], references: [id], onDelete: Cascade)
+  id          String         @id @default(cuid())
+  auditId     String
+  audit       InventoryAudit @relation(fields: [auditId], references: [id], onDelete: Cascade)
 
-  productId      String
-  product        Product        @relation(fields: [productId], references: [id])
+  productId   String
+  product     Product        @relation(fields: [productId], references: [id])
 
-  systemStock    Int
-  actualStock    Int
-  difference     Int
-  costAtAudit    Float          @default(0)
+  systemStock Int
+  actualStock Int
+  difference  Int
+  costAtAudit Float          @default(0)
 
-  createdAt      DateTime       @default(now())
+  createdAt   DateTime       @default(now())
 
   @@index([auditId])
   @@index([productId])
 }
 
 model BankAccount {
-  id            String            @id @default(cuid())
-  bankName      String
-  accountNumber String
-  branch        String?
-  currency      String            @default("EGP")
-  balance       Float             @default(0)
-  
-  checks        Check[]
-  transactions  BankTransaction[]
-  accountTransactions AccountTransaction[]
-  fixedAssets   FixedAsset[]
+  id                  String               @id @default(cuid())
+  bankName            String
+  accountNumber       String
+  branch              String?
+  currency            String               @default("EGP")
+  balance             Float                @default(0)
 
-  createdAt     DateTime          @default(now())
-  updatedAt     DateTime          @updatedAt
+  chartAccountId      String?
+  chartAccount        ChartAccount?        @relation(fields: [chartAccountId], references: [id])
+
+  checks              Check[]
+  transactions        BankTransaction[]
+  accountTransactions AccountTransaction[]
+  fixedAssets         FixedAsset[]
+
+  createdAt           DateTime             @default(now())
+  updatedAt           DateTime             @updatedAt
 
   @@unique([bankName, accountNumber])
 }
 
 model Check {
-  id              String       @id @default(cuid())
-  checkNo         String
-  type            String       
-  status          String       @default("PORTFOLIO") 
+  id               String            @id @default(cuid())
+  checkNo          String
+  type             String
+  status           String            @default("PORTFOLIO")
 
-  amount          Float
-  currency        String       @default("EGP")
-  
-  drawnBank       String
-  issueDate       DateTime
-  dueDate         DateTime
-  collectedDate   DateTime?
-  bouncedReason   String?
-  notes           String?
+  amount           Float
+  currency         String            @default("EGP")
 
-  partyType       String       
-  customerId      String?
-  customer        Customer?    @relation(fields: [customerId], references: [id])
-  vendorId        String?
-  vendor          Vendor?      @relation(fields: [vendorId], references: [id])
+  drawnBank        String
+  issueDate        DateTime
+  dueDate          DateTime
+  collectedDate    DateTime?
+  bouncedReason    String?
+  notes            String?
 
-  collectedBankId String?
-  collectedBank   BankAccount? @relation(fields: [collectedBankId], references: [id])
-  collectedSafeId String?
-  collectedSafe   Safe?        @relation("SafeCollectedChecks", fields: [collectedSafeId], references: [id])
+  partyType        String
+  customerId       String?
+  customer         Customer?         @relation(fields: [customerId], references: [id])
+  vendorId         String?
+  vendor           Vendor?           @relation(fields: [vendorId], references: [id])
 
-  userId          String
-  user            User         @relation(fields: [userId], references: [id])
+  collectedBankId  String?
+  collectedBank    BankAccount?      @relation(fields: [collectedBankId], references: [id])
+  collectedSafeId  String?
+  collectedSafe    Safe?             @relation("SafeCollectedChecks", fields: [collectedSafeId], references: [id])
+
+  userId           String
+  user             User              @relation(fields: [userId], references: [id])
 
   bankTransactions BankTransaction[]
 
-  createdAt       DateTime     @default(now())
-  updatedAt       DateTime     @updatedAt
+  createdAt        DateTime          @default(now())
+  updatedAt        DateTime          @updatedAt
 
   @@index([checkNo])
   @@index([type])
@@ -546,69 +552,69 @@ model Check {
 }
 
 model BankTransaction {
-  id            String       @id @default(cuid())
-  bankAccountId String
-  bankAccount   BankAccount  @relation(fields: [bankAccountId], references: [id], onDelete: Cascade)
-  
-  type          String       
-  amount        Float
-  description   String?
-  reference     String?
-  
-  checkId       String?
-  check         Check?       @relation(fields: [checkId], references: [id], onDelete: SetNull)
+  id              String      @id @default(cuid())
+  bankAccountId   String
+  bankAccount     BankAccount @relation(fields: [bankAccountId], references: [id], onDelete: Cascade)
 
-  transactionDate DateTime   @default(now())
-  createdAt       DateTime   @default(now())
+  type            String
+  amount          Float
+  description     String?
+  reference       String?
+
+  checkId         String?
+  check           Check?      @relation(fields: [checkId], references: [id], onDelete: SetNull)
+
+  transactionDate DateTime    @default(now())
+  createdAt       DateTime    @default(now())
 
   @@index([bankAccountId])
   @@index([type])
 }
 
 model OtherAccount {
-  id          String   @id @default(cuid())
-  name        String
-  code        String   @unique
-  phone       String?
-  type        String   @default("CREDITOR") 
+  id           String               @id @default(cuid())
+  name         String
+  code         String               @unique
+  phone        String?
+  type         String               @default("CREDITOR")
 
-  notes       String?
-  balance     Float    @default(0) 
+  notes        String?
+  balance      Float                @default(0)
 
   transactions AccountTransaction[]
   fixedAssets  FixedAsset[]
 
-  createdAt   DateTime @default(now())
-  updatedAt   DateTime @updatedAt
+  createdAt    DateTime             @default(now())
+  updatedAt    DateTime             @updatedAt
 
   @@index([code])
   @@index([type])
 }
 
 model AccountTransaction {
-  id              String        @id @default(cuid())
+  id              String       @id @default(cuid())
   accountId       String
-  account         OtherAccount  @relation(fields: [accountId], references: [id], onDelete: Cascade)
+  account         OtherAccount @relation(fields: [accountId], references: [id], onDelete: Cascade)
 
-  type            String        
+  type            String
   amount          Float
   description     String?
   reference       String?
 
   safeId          String?
-  safe            Safe?         @relation(fields: [safeId], references: [id])
-  
+  safe            Safe?        @relation(fields: [safeId], references: [id])
+
   bankAccountId   String?
-  bankAccount     BankAccount?  @relation(fields: [bankAccountId], references: [id])
+  bankAccount     BankAccount? @relation(fields: [bankAccountId], references: [id])
 
   vendorId        String?
-  vendor          Vendor?       @relation(fields: [vendorId], references: [id])
+  vendor          Vendor?      @relation(fields: [vendorId], references: [id])
 
   userId          String
-  user            User          @relation(fields: [userId], references: [id])
+  user            User         @relation(fields: [userId], references: [id])
 
-  transactionDate DateTime      @default(now())
-  createdAt       DateTime      @default(now())
+  transactionDate DateTime     @default(now())
+  createdAt       DateTime     @default(now())
 
   @@index([accountId])
   @@index([type])
@@ -617,20 +623,20 @@ model AccountTransaction {
 model FixedAsset {
   id                String        @id @default(cuid())
   assetCode         String        @unique
-  name              String        
-  category          String        
-  
-  purchaseDate      DateTime      @default(now())
-  purchaseCost      Float         
-  currentValue      Float         
-  depreciationRate  Float         @default(0) 
+  name              String
+  category          String
 
-  status            String        @default("ACTIVE") 
-  location          String?       
+  purchaseDate      DateTime      @default(now())
+  purchaseCost      Float
+  currentValue      Float
+  depreciationRate  Float         @default(0)
+
+  status            String        @default("ACTIVE")
+  location          String?
   notes             String?
 
-  paymentMethod     String        
-  
+  paymentMethod     String
+
   safeId            String?
   safe              Safe?         @relation(fields: [safeId], references: [id])
 
@@ -654,57 +660,137 @@ model FixedAsset {
   @@index([status])
 }
 
+// =========================================================================
+// نظام الحسابات العام (ERP): القيود + الشجرة الهرمية + مراكز التكلفة + الفترات
+// =========================================================================
+
 model JournalEntry {
-  id          String             @id @default(cuid())
-  entryNo     Int                @default(autoincrement())
-  date        DateTime           @default(now())
-  description String
-  reference   String?
-  totalAmount Float              @default(0)
+  id             String             @id @default(cuid())
+  entryNo        Int                @default(autoincrement())
+  date           DateTime           @default(now())
+  description    String
+  reference      String?
+  totalAmount    Float              @default(0)
 
-  userId      String
-  user        User               @relation(fields: [userId], references: [id])
+  status         String             @default("POSTED") // DRAFT | POSTED | REVERSED
+  sourceType     String             @default("MANUAL") // MANUAL | ORDER | BAZAAR | PURCHASE | PURCHASE_RETURN | SALES_RETURN | PAYMENT | CHECK | ASSET | AUDIT | DEPRECIATION | CLOSING
+  sourceId       String?
+  reversedById   String?
+  fiscalPeriodId String?
+  fiscalPeriod   FiscalPeriod?      @relation(fields: [fiscalPeriodId], references: [id])
 
-  lines       JournalEntryLine[]
+  userId         String
+  user           User               @relation(fields: [userId], references: [id])
 
-  createdAt   DateTime           @default(now())
-  updatedAt   DateTime           @updatedAt
+  lines          JournalEntryLine[]
+
+  createdAt      DateTime           @default(now())
+  updatedAt      DateTime           @updatedAt
 
   @@index([entryNo])
   @@index([date])
+  @@index([sourceType, sourceId])
+  @@index([status])
 }
 
 model JournalEntryLine {
-  id          String       @id @default(cuid())
-  entryId     String
-  entry       JournalEntry @relation(fields: [entryId], references: [id], onDelete: Cascade)
+  id             String        @id @default(cuid())
+  entryId        String
+  entry          JournalEntry  @relation(fields: [entryId], references: [id], onDelete: Cascade)
 
-  accountType String       
-  accountId   String?
-  accountName String
-  debit       Float        @default(0)
-  credit      Float        @default(0)
-  notes       String?
+  chartAccountId String?
+  chartAccount   ChartAccount? @relation(fields: [chartAccountId], references: [id])
+  costCenterId   String?
+  costCenter     CostCenter?   @relation(fields: [costCenterId], references: [id])
+
+  accountType    String
+  accountId      String?
+  accountName    String
+
+  debit          Float         @default(0)
+  credit         Float         @default(0)
+
+  currency       String        @default("EGP")
+  exchangeRate   Float         @default(1.0)
+  foreignDebit   Float         @default(0)
+  foreignCredit  Float         @default(0)
+
+  notes          String?
 
   @@index([entryId])
   @@index([accountType])
+  @@index([chartAccountId])
+  @@index([costCenterId])
 }
 
 model ChartAccount {
-  id          String   @id @default(cuid())
-  code        String   @unique
-  name        String
-  type        String   @default("DEBIT") 
-  category    String   
-  parentCode  String?
-  balance     Float    @default(0)
-  description String?
-  createdAt   DateTime @default(now())
-  updatedAt   DateTime @updatedAt
+  id            String             @id @default(cuid())
+  code          String             @unique
+  name          String
+  type          String             @default("DEBIT") // DEBIT | CREDIT
+  category      String             // ASSET | LIABILITY | EQUITY | REVENUE | EXPENSE
+  parentCode    String?
+  balance       Float              @default(0)
+  description   String?
+
+  parentId      String?
+  parent        ChartAccount?      @relation("ChartHierarchy", fields: [parentId], references: [id], onDelete: Restrict)
+  children      ChartAccount[]     @relation("ChartHierarchy")
+  level         Int                @default(1)
+  isGroup       Boolean            @default(false)
+  isSystem      Boolean            @default(false)
+  isActive      Boolean            @default(true)
+  reportType    String             @default("BALANCE_SHEET") // BALANCE_SHEET | INCOME_STATEMENT
+  cashFlowType  String?            // CASH_EQUIVALENT | OPERATING | INVESTING | FINANCING
+  subLedgerType String?            // CUSTOMER | VENDOR | SAFE | BANK | EMPLOYEE | FIXED_ASSET | OTHER_ACCOUNT
+
+  journalLines  JournalEntryLine[]
+  safes         Safe[]
+  bankAccounts  BankAccount[]
+
+  createdAt     DateTime           @default(now())
+  updatedAt     DateTime           @updatedAt
 
   @@index([code])
   @@index([parentCode])
+  @@index([parentId])
   @@index([category])
+}
+
+model CostCenter {
+  id           String             @id @default(cuid())
+  code         String             @unique
+  name         String             @unique
+  description  String?
+  isActive     Boolean            @default(true)
+  journalLines JournalEntryLine[]
+  createdAt    DateTime           @default(now())
+  updatedAt    DateTime           @updatedAt
+}
+
+model FiscalYear {
+  id        String         @id @default(cuid())
+  name      String         @unique
+  startDate DateTime
+  endDate   DateTime
+  isClosed  Boolean        @default(false)
+  periods   FiscalPeriod[]
+  createdAt DateTime       @default(now())
+}
+
+model FiscalPeriod {
+  id             String         @id @default(cuid())
+  fiscalYearId   String
+  fiscalYear     FiscalYear     @relation(fields: [fiscalYearId], references: [id], onDelete: Cascade)
+  name           String
+  monthIndex     Int
+  startDate      DateTime
+  endDate        DateTime
+  isClosed       Boolean        @default(false)
+  journalEntries JournalEntry[]
+
+  @@unique([fiscalYearId, monthIndex])
+  @@index([startDate, endDate])
 }
 
 // =========================================================================
@@ -712,37 +798,37 @@ model ChartAccount {
 // =========================================================================
 
 model Warehouse {
-  id             String             @id @default(cuid())
-  name           String             @unique
-  code           String             @unique
-  location       String?
-  isDefault      Boolean            @default(false)
-  
-  stocks         WarehouseStock[]
-  orders         Order[]
-  returns        ReturnOrder[]
-  audits         InventoryAudit[]
-  transfersFrom  StockTransfer[]    @relation("TransferSource")
-  transfersTo    StockTransfer[]    @relation("TransferDestination")
+  id            String           @id @default(cuid())
+  name          String           @unique
+  code          String           @unique
+  location      String?
+  isDefault     Boolean          @default(false)
 
-  createdAt      DateTime           @default(now())
-  updatedAt      DateTime           @updatedAt
+  stocks        WarehouseStock[]
+  orders        Order[]
+  returns       ReturnOrder[]
+  audits        InventoryAudit[]
+  transfersFrom StockTransfer[]  @relation("TransferSource")
+  transfersTo   StockTransfer[]  @relation("TransferDestination")
+
+  createdAt     DateTime         @default(now())
+  updatedAt     DateTime         @updatedAt
 
   @@index([code])
 }
 
 model WarehouseStock {
-  id             String      @id @default(cuid())
-  warehouseId    String
-  warehouse      Warehouse   @relation(fields: [warehouseId], references: [id], onDelete: Cascade)
+  id          String    @id @default(cuid())
+  warehouseId String
+  warehouse   Warehouse @relation(fields: [warehouseId], references: [id], onDelete: Cascade)
 
-  productId      String
-  product        Product     @relation(fields: [productId], references: [id], onDelete: Cascade)
+  productId   String
+  product     Product   @relation(fields: [productId], references: [id], onDelete: Cascade)
 
-  quantity       Int         @default(0)
+  quantity    Int       @default(0)
 
-  createdAt      DateTime    @default(now())
-  updatedAt      DateTime    @updatedAt
+  createdAt   DateTime  @default(now())
+  updatedAt   DateTime  @updatedAt
 
   @@unique([warehouseId, productId])
   @@index([warehouseId])
@@ -750,25 +836,25 @@ model WarehouseStock {
 }
 
 model StockTransfer {
-  id              String             @id @default(cuid())
-  transferNo      Int                @default(autoincrement())
-  
+  id              String              @id @default(cuid())
+  transferNo      Int                 @default(autoincrement())
+
   fromWarehouseId String
-  fromWarehouse   Warehouse          @relation("TransferSource", fields: [fromWarehouseId], references: [id])
+  fromWarehouse   Warehouse           @relation("TransferSource", fields: [fromWarehouseId], references: [id])
 
   toWarehouseId   String
-  toWarehouse     Warehouse          @relation("TransferDestination", fields: [toWarehouseId], references: [id])
+  toWarehouse     Warehouse           @relation("TransferDestination", fields: [toWarehouseId], references: [id])
 
-  date            DateTime           @default(now())
+  date            DateTime            @default(now())
   notes           String?
 
   userId          String
-  user            User               @relation(fields: [userId], references: [id])
+  user            User                @relation(fields: [userId], references: [id])
 
   items           StockTransferItem[]
 
-  createdAt       DateTime           @default(now())
-  updatedAt       DateTime           @updatedAt
+  createdAt       DateTime            @default(now())
+  updatedAt       DateTime            @updatedAt
 
   @@index([transferNo])
   @@index([fromWarehouseId])
@@ -776,16 +862,16 @@ model StockTransfer {
 }
 
 model StockTransferItem {
-  id          String        @id @default(cuid())
-  transferId  String
-  transfer    StockTransfer @relation(fields: [transferId], references: [id], onDelete: Cascade)
+  id         String        @id @default(cuid())
+  transferId String
+  transfer   StockTransfer @relation(fields: [transferId], references: [id], onDelete: Cascade)
 
-  productId   String
-  product     Product       @relation(fields: [productId], references: [id])
+  productId  String
+  product    Product       @relation(fields: [productId], references: [id])
 
-  quantity    Int
+  quantity   Int
 
-  createdAt   DateTime      @default(now())
+  createdAt  DateTime      @default(now())
 
   @@index([transferId])
   @@index([productId])
