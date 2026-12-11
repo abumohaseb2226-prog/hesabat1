@@ -6,7 +6,7 @@ import bcrypt from 'bcryptjs'
 import { getServerSession } from 'next-auth'
 import { authOptions } from '@/auth'
 import { syncPaymentToHrApp } from '@/lib/hr-sync'
-import { postPaymentToLedger, removeAutoEntriesByReferences } from '@/lib/accounting-engine'
+import { postInventoryAdjustmentToLedger, postPaymentToLedger, removeAutoEntriesByReferences } from '@/lib/accounting-engine'
 
 // ==========================================
 // 1. إدارة المستخدمين (Users)
@@ -49,6 +49,40 @@ export async function getUsers() {
 // 2. إدارة المنتجات (Products)
 // ==========================================
 
+// Phase 5 inventory posting helpers
+async function getInventoryJournalUserId(tx: any) {
+  const session = await getServerSession(authOptions)
+  if (session?.user?.image) return session.user.image as string
+  const user = await tx.user.findFirst({
+    where: { role: { in: ['ADMIN', 'OWNER', 'ACCOUNTANT'] } },
+    orderBy: { id: 'asc' },
+  })
+  if (!user) throw new Error('لا يوجد مستخدم محاسبي لترحيل تسوية المخزون')
+  return user.id
+}
+
+async function postInventoryDelta(
+  tx: any,
+  reference: string,
+  sourceId: string,
+  description: string,
+  amount: number,
+  counterpart: 'OPENING' | 'SURPLUS_SHORTAGE'
+) {
+  if (Math.round(amount * 100) === 0) return
+  const userId = await getInventoryJournalUserId(tx)
+  await postInventoryAdjustmentToLedger(tx, {
+    reference,
+    sourceId,
+    description,
+    amount,
+    counterpart,
+    date: new Date(),
+    userId,
+  })
+}
+
+
 export async function addProduct(data: any) {
   try {
     let targetWhId = data.warehouseId
@@ -59,9 +93,12 @@ export async function addProduct(data: any) {
       targetWhId = defWh?.id
     }
 
+    let inventoryValue = 0
+    await prisma.$transaction(async (tx) => {
     for (const item of data.colors) {
       const stock = parseInt(item.stock) || 0
-      const product = await prisma.product.upsert({
+      inventoryValue += stock * (parseFloat(data.cost) || 0)
+      const product = await tx.product.upsert({
         where: {
           modelNo_color: {
             modelNo: data.modelNo,
@@ -91,7 +128,7 @@ export async function addProduct(data: any) {
       })
 
       if (targetWhId && stock > 0) {
-        await prisma.warehouseStock.upsert({
+        await tx.warehouseStock.upsert({
           where: {
             warehouseId_productId: {
               warehouseId: targetWhId,
@@ -110,10 +147,23 @@ export async function addProduct(data: any) {
       }
     }
 
+    await postInventoryDelta(
+      tx,
+      `INV-ADD-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`,
+      String(data.modelNo || 'product'),
+      `إدخال مخزون منتج ${data.modelNo || ''}`,
+      inventoryValue,
+      'OPENING'
+    )
+    })
+
     revalidatePath('/admin/products')
     revalidatePath('/admin/notifications')
     revalidatePath('/admin/reports')
     revalidatePath('/admin/warehouses')
+    revalidatePath('/admin/chart-of-accounts')
+    revalidatePath('/admin/journal-entries')
+    revalidatePath('/admin/reports/financial')
     return { success: true }
   } catch (e) {
     console.error(e)
@@ -123,28 +173,80 @@ export async function addProduct(data: any) {
 
 export async function updateProduct(id: string, data: any) {
   try {
-    await prisma.product.update({
-      where: { id },
-      data: {
-        modelNo: data.modelNo,
-        description: data.description,
-        vendor: data.vendor,
-        color: data.color,
-        price: parseFloat(data.price),
-        cost: parseFloat(data.cost) || 0,
-        discount: parseFloat(data.discount) || 0,
-        stockQty: parseInt(data.stockQty),
-        currentStock: parseInt(data.stockQty),
-        status: data.status,
-      },
+    await prisma.$transaction(async (tx) => {
+      const oldProduct = await tx.product.findUnique({ where: { id } })
+      if (!oldProduct) throw new Error('الصنف غير موجود')
+
+      const newCurrentStock =
+        data.stockQty === undefined || data.stockQty === null || data.stockQty === ''
+          ? oldProduct.currentStock
+          : parseInt(data.stockQty)
+      const quantityDelta = newCurrentStock - oldProduct.currentStock
+      const newCost = parseFloat(data.cost) || 0
+      const inventoryValueDelta =
+        newCurrentStock * newCost - oldProduct.currentStock * (oldProduct.cost || 0)
+
+      await tx.product.update({
+        where: { id },
+        data: {
+          modelNo: data.modelNo,
+          description: data.description,
+          vendor: data.vendor,
+          color: data.color,
+          price: parseFloat(data.price),
+          cost: newCost,
+          discount: parseFloat(data.discount) || 0,
+          stockQty: oldProduct.stockQty + quantityDelta,
+          currentStock: newCurrentStock,
+          status: data.status,
+        },
+      })
+
+      if (quantityDelta !== 0) {
+        const warehouse = data.warehouseId
+          ? await tx.warehouse.findUnique({ where: { id: data.warehouseId } })
+          : await tx.warehouse.findFirst({ where: { isDefault: true } })
+        if (warehouse) {
+          await tx.warehouseStock.upsert({
+            where: {
+              warehouseId_productId: {
+                warehouseId: warehouse.id,
+                productId: id,
+              },
+            },
+            update: { quantity: { increment: quantityDelta } },
+            create: {
+              warehouseId: warehouse.id,
+              productId: id,
+              quantity: quantityDelta,
+            },
+          })
+        }
+      }
+
+      await postInventoryDelta(
+        tx,
+        `INV-ADJ-${id}-${Date.now()}`,
+        id,
+        `تسوية مخزون وتكلفة الصنف ${oldProduct.modelNo} - ${oldProduct.color}`,
+        inventoryValueDelta,
+        'SURPLUS_SHORTAGE'
+      )
     })
+
     revalidatePath('/admin/products')
     revalidatePath('/admin/notifications')
+    revalidatePath('/admin/warehouses')
+    revalidatePath('/admin/chart-of-accounts')
+    revalidatePath('/admin/journal-entries')
+    revalidatePath('/admin/reports/financial')
     return { success: true }
   } catch (e) {
+    console.error(e)
     return { success: false, error: 'فشل التعديل' }
   }
 }
+
 
 export async function addBulkProducts(products: any[], warehouseId?: string) {
   try {
@@ -157,6 +259,8 @@ export async function addBulkProducts(products: any[], warehouseId?: string) {
     }
 
     let count = 0
+    let inventoryValue = 0
+    await prisma.$transaction(async (tx) => {
     for (const p of products) {
       if (p.modelNo && p.color) {
         const productStatus = p.status && p.status.toUpperCase() === 'CLOSED' ? 'CLOSED' : 'OPEN'
@@ -165,13 +269,14 @@ export async function addBulkProducts(products: any[], warehouseId?: string) {
         const rowWhName = p.warehouse || p['المخزن'] || p['اسم المخزن']
         let rowWhId = targetWhId
         if (rowWhName) {
-          const foundWh = await prisma.warehouse.findFirst({
+          const foundWh = await tx.warehouse.findFirst({
             where: { name: String(rowWhName).trim() },
           })
           if (foundWh) rowWhId = foundWh.id
         }
 
-        const product = await prisma.product.upsert({
+        inventoryValue += stock * (parseFloat(p.cost) || 0)
+        const product = await tx.product.upsert({
           where: {
             modelNo_color: {
               modelNo: String(p.modelNo).trim(),
@@ -203,7 +308,7 @@ export async function addBulkProducts(products: any[], warehouseId?: string) {
         })
 
         if (rowWhId && stock > 0) {
-          await prisma.warehouseStock.upsert({
+          await tx.warehouseStock.upsert({
             where: {
               warehouseId_productId: {
                 warehouseId: rowWhId,
@@ -224,9 +329,22 @@ export async function addBulkProducts(products: any[], warehouseId?: string) {
         count++
       }
     }
+    await postInventoryDelta(
+      tx,
+      `INV-IMPORT-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`,
+      'bulk-import',
+      'إدخال مخزون بالاستيراد الجماعي',
+      inventoryValue,
+      'OPENING'
+    )
+    })
+
     revalidatePath('/admin/products')
     revalidatePath('/admin/reports')
     revalidatePath('/admin/warehouses')
+    revalidatePath('/admin/chart-of-accounts')
+    revalidatePath('/admin/journal-entries')
+    revalidatePath('/admin/reports/financial')
     return { success: true, count }
   } catch (e) {
     return { success: false, error: 'حدث خطأ أثناء الاستيراد' }
@@ -248,6 +366,8 @@ export async function updateInitialStockBulk(
 
     let updatedCount = 0
     let notFoundCount = 0
+    let inventoryValueDelta = 0
+    await prisma.$transaction(async (tx) => {
 
     for (const item of items) {
       if (!item.modelNo || !item.color) continue
@@ -258,7 +378,7 @@ export async function updateInitialStockBulk(
 
       if (isNaN(newInitialStock)) continue
 
-      const product = await prisma.product.findUnique({
+      const product = await tx.product.findUnique({
         where: {
           modelNo_color: {
             modelNo: modelNoStr,
@@ -293,7 +413,8 @@ export async function updateInitialStockBulk(
 
       const newCurrentStock = newInitialStock - netCustomerSales - totalVendorReturns
 
-      await prisma.product.update({
+      inventoryValueDelta += (newCurrentStock - product.currentStock) * (product.cost || 0)
+      await tx.product.update({
         where: { id: product.id },
         data: {
           stockQty: newInitialStock,
@@ -302,7 +423,8 @@ export async function updateInitialStockBulk(
       })
 
       if (targetWhId) {
-        await prisma.warehouseStock.upsert({
+        const quantityDelta = newCurrentStock - product.currentStock
+        await tx.warehouseStock.upsert({
           where: {
             warehouseId_productId: {
               warehouseId: targetWhId,
@@ -310,12 +432,12 @@ export async function updateInitialStockBulk(
             },
           },
           update: {
-            quantity: Math.max(0, newCurrentStock),
+            quantity: { increment: quantityDelta },
           },
           create: {
             warehouseId: targetWhId,
             productId: product.id,
-            quantity: Math.max(0, newCurrentStock),
+            quantity: quantityDelta,
           },
         })
       }
@@ -323,10 +445,23 @@ export async function updateInitialStockBulk(
       updatedCount++
     }
 
+    await postInventoryDelta(
+      tx,
+      `INV-OPENING-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`,
+      'initial-stock-bulk',
+      'تسوية أرصدة مخزون افتتاحية جماعية',
+      inventoryValueDelta,
+      'OPENING'
+    )
+    })
+
     revalidatePath('/admin/products')
     revalidatePath('/admin/reports')
     revalidatePath('/admin/warehouses')
     revalidatePath('/sorting')
+    revalidatePath('/admin/chart-of-accounts')
+    revalidatePath('/admin/journal-entries')
+    revalidatePath('/admin/reports/financial')
 
     return { success: true, updatedCount, notFoundCount }
   } catch (error: any) {
@@ -378,11 +513,15 @@ export async function syncFromGoogleSheets(startDateStr: string) {
     const headers = lines[0].split(',').map((h) => h.trim())
     const rows = lines.slice(1)
 
-    const syncOp = await prisma.syncOperation.create({
+    let processedCount = 0
+    let inventoryValue = 0
+    let syncOperationId = ''
+
+    await prisma.$transaction(async (tx) => {
+    const syncOp = await tx.syncOperation.create({
       data: { startDate: SYNC_START_DATE },
     })
-
-    let processedCount = 0
+    syncOperationId = syncOp.id
 
     for (const row of rows) {
       const values = row
@@ -408,22 +547,23 @@ export async function syncFromGoogleSheets(startDateStr: string) {
       for (const modelNo of modelCodes) {
         const compositeKey = `${data['id']}-${modelNo}`
 
-        const existingRecord = await prisma.syncRecord.findUnique({
+        const existingRecord = await tx.syncRecord.findUnique({
           where: { uniqueKey: compositeKey },
         })
         if (existingRecord) continue
 
-        const product = await prisma.product.findFirst({
+        const product = await tx.product.findFirst({
           where: { modelNo: modelNo, vendor: data['khcode'] },
         })
 
         if (product) {
-          await prisma.product.update({
+          inventoryValue += totalPieces * (product.cost || 0)
+          await tx.product.update({
             where: { id: product.id },
             data: { stockQty: { increment: totalPieces }, currentStock: { increment: totalPieces } },
           })
 
-          await prisma.syncRecord.create({
+          await tx.syncRecord.create({
             data: {
               syncOperationId: syncOp.id,
               productId: product.id,
@@ -437,17 +577,32 @@ export async function syncFromGoogleSheets(startDateStr: string) {
     }
 
     if (processedCount > 0) {
-      await prisma.syncOperation.update({
+      await tx.syncOperation.update({
         where: { id: syncOp.id },
         data: { itemsCount: processedCount },
       })
+      await postInventoryDelta(
+        tx,
+        `INV-SYNC-${syncOp.id}`,
+        syncOp.id,
+        'إدخال مخزون من مزامنة Google Sheets',
+        inventoryValue,
+        'OPENING'
+      )
     } else {
-      await prisma.syncOperation.delete({ where: { id: syncOp.id } })
+      await tx.syncOperation.delete({ where: { id: syncOp.id } })
+    }
+    })
+
+    if (processedCount === 0) {
       return { success: true, message: `لم يتم العثور على حركات جديدة.` }
     }
 
     revalidatePath('/admin/products')
     revalidatePath('/admin/reports')
+    revalidatePath('/admin/chart-of-accounts')
+    revalidatePath('/admin/journal-entries')
+    revalidatePath('/admin/reports/financial')
 
     return {
       success: true,
@@ -468,72 +623,160 @@ export async function getSyncOperations() {
 
 export async function revertSyncOperation(operationId: string) {
   try {
-    const records = await prisma.syncRecord.findMany({
-      where: { syncOperationId: operationId },
-    })
-
-    for (const record of records) {
-      await prisma.product.update({
-        where: { id: record.productId },
-        data: {
-          stockQty: { decrement: record.quantityAdded },
-          currentStock: { decrement: record.quantityAdded },
-        },
+    await prisma.$transaction(async (tx) => {
+      const records = await tx.syncRecord.findMany({
+        where: { syncOperationId: operationId },
+        include: { product: true },
       })
-    }
 
-    await prisma.syncOperation.delete({ where: { id: operationId } })
+      let inventoryValue = 0
+      for (const record of records) {
+        inventoryValue += record.quantityAdded * (record.product.cost || 0)
+        await tx.product.update({
+          where: { id: record.productId },
+          data: {
+            stockQty: { decrement: record.quantityAdded },
+            currentStock: { decrement: record.quantityAdded },
+          },
+        })
+      }
+
+      await postInventoryDelta(
+        tx,
+        `INV-SYNC-REV-${operationId}`,
+        operationId,
+        'عكس إدخال مخزون مزامنة Google Sheets',
+        -inventoryValue,
+        'OPENING'
+      )
+
+      await tx.syncOperation.delete({ where: { id: operationId } })
+    })
 
     revalidatePath('/admin/products')
     revalidatePath('/admin/reports')
+    revalidatePath('/admin/chart-of-accounts')
+    revalidatePath('/admin/journal-entries')
+    revalidatePath('/admin/reports/financial')
     return { success: true }
   } catch (e: any) {
+    console.error(e)
     return { success: false, error: 'حدث خطأ أثناء التراجع.' }
   }
 }
 
+
 export async function deleteProduct(id: string) {
   try {
-    await prisma.product.delete({ where: { id } })
+    await prisma.$transaction(async (tx) => {
+      const product = await tx.product.findUnique({
+        where: { id },
+        include: { _count: { select: { orderItems: true } } },
+      })
+      if (!product) throw new Error('الصنف غير موجود')
+      if (product._count.orderItems > 0) {
+        throw new Error('لا يمكن حذف الصنف لأنه مرتبط بطلبات سابقة')
+      }
+
+      await postInventoryDelta(
+        tx,
+        `INV-DELETE-${id}-${Date.now()}`,
+        id,
+        `حذف صنف من المخزون ${product.modelNo} - ${product.color}`,
+        -product.currentStock * (product.cost || 0),
+        'SURPLUS_SHORTAGE'
+      )
+      await tx.product.delete({ where: { id } })
+    })
+
     revalidatePath('/admin/products')
     revalidatePath('/admin/notifications')
+    revalidatePath('/admin/chart-of-accounts')
+    revalidatePath('/admin/journal-entries')
+    revalidatePath('/admin/reports/financial')
     return { success: true }
-  } catch (e) {
-    return { success: false, error: 'لا يمكن حذف الصنف لأنه مرتبط بطلبات سابقة' }
+  } catch (e: any) {
+    return { success: false, error: e.message || 'لا يمكن حذف الصنف لأنه مرتبط بطلبات سابقة' }
   }
 }
 
 export async function deleteBulkProducts(ids: string[]) {
   try {
-    const res = await prisma.product.deleteMany({
-      where: {
-        id: { in: ids },
-        orderItems: { none: {} },
-      },
+    const result = await prisma.$transaction(async (tx) => {
+      const products = await tx.product.findMany({
+        where: { id: { in: ids }, orderItems: { none: {} } },
+      })
+      const inventoryValue = products.reduce(
+        (sum, product) => sum + product.currentStock * (product.cost || 0),
+        0
+      )
+
+      await postInventoryDelta(
+        tx,
+        `INV-DELETE-BULK-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`,
+        'bulk-delete',
+        'حذف أصناف من المخزون',
+        -inventoryValue,
+        'SURPLUS_SHORTAGE'
+      )
+
+      const res = await tx.product.deleteMany({
+        where: { id: { in: products.map((product) => product.id) } },
+      })
+      return res
     })
+
     revalidatePath('/admin/products')
     revalidatePath('/admin/notifications')
-    return { success: true, deleted: res.count, failed: ids.length - res.count }
+    revalidatePath('/admin/chart-of-accounts')
+    revalidatePath('/admin/journal-entries')
+    revalidatePath('/admin/reports/financial')
+    return { success: true, deleted: result.count, failed: ids.length - result.count }
   } catch (e) {
+    console.error(e)
     return { success: false, error: 'حدث خطأ أثناء الحذف' }
   }
 }
 
 export async function deleteAllProducts() {
   try {
-    const res = await prisma.product.deleteMany({
-      where: {
-        orderItems: { none: {} },
-      },
+    const result = await prisma.$transaction(async (tx) => {
+      const products = await tx.product.findMany({
+        where: { orderItems: { none: {} } },
+      })
+      const inventoryValue = products.reduce(
+        (sum, product) => sum + product.currentStock * (product.cost || 0),
+        0
+      )
+
+      await postInventoryDelta(
+        tx,
+        `INV-DELETE-ALL-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`,
+        'delete-all-products',
+        'حذف كل الأصناف غير المرتبطة بطلبات من المخزون',
+        -inventoryValue,
+        'SURPLUS_SHORTAGE'
+      )
+
+      const res = await tx.product.deleteMany({
+        where: { id: { in: products.map((product) => product.id) } },
+      })
+      const remaining = await tx.product.count()
+      return { deleted: res.count, failed: remaining }
     })
-    const remaining = await prisma.product.count()
+
     revalidatePath('/admin/products')
     revalidatePath('/admin/notifications')
-    return { success: true, deleted: res.count, failed: remaining }
+    revalidatePath('/admin/chart-of-accounts')
+    revalidatePath('/admin/journal-entries')
+    revalidatePath('/admin/reports/financial')
+    return { success: true, deleted: result.deleted, failed: result.failed }
   } catch (e) {
+    console.error(e)
     return { success: false, error: 'حدث خطأ غير متوقع' }
   }
 }
+
 
 export async function getProducts() {
   const products = await prisma.product.findMany({
@@ -935,23 +1178,253 @@ export async function getPayments(params?: {
 
 export async function updatePayment(id: string, data: any) {
   try {
-    await prisma.payment.update({
-      where: { id },
-      data: {
-        amount: parseFloat(data.amount),
-        description: data.description,
-        type: data.type,
-        currency: data.currency,
-        safeId: data.safeId,
-        targetSafeId: data.targetSafeId,
-        customerId: data.customerId,
-      },
+    const updatedPayment = await prisma.$transaction(async (tx) => {
+      const payment = await tx.payment.findUnique({ where: { id } })
+      if (!payment) throw new Error('الحركة النقدية غير موجودة')
+
+      const description = data.description ?? payment.description
+      const linkedDescription = `${payment.description || ''} ${description || ''}`
+      const isDocumentPayment =
+        /للأوردر رقم #\d+/.test(linkedDescription) ||
+        /مرتجع #\d+/.test(linkedDescription) ||
+        /استبدال مرتجع #\d+/.test(linkedDescription)
+
+      if (isDocumentPayment) {
+        throw new Error(
+          'لا يمكن تعديل حركة مرتبطة بأوردر أو مرتجع من إدارة النقدية. عدّل المستند الأصلي حتى تتحدث قيوده ومخزونه معاً.'
+        )
+      }
+
+      const amount = Math.round((parseFloat(data.amount ?? payment.amount) || 0) * 100) / 100
+      const type = data.type || payment.type
+      const currency = data.currency || payment.currency || 'EGP'
+      const safeId = data.safeId || payment.safeId
+      const targetSafeId =
+        type === 'TRANSFER' ? data.targetSafeId || payment.targetSafeId : null
+      const customerId = data.customerId ?? payment.customerId
+      const vendorId = data.vendorId ?? payment.vendorId
+      const paymentDate = data.paymentDate || data.date
+        ? new Date(
+            String(data.paymentDate || data.date).includes('T')
+              ? data.paymentDate || data.date
+              : `${data.paymentDate || data.date}T12:00:00`
+          )
+        : payment.createdAt
+
+      if (amount <= 0) throw new Error('المبلغ يجب أن يكون أكبر من صفر')
+      if (!safeId) throw new Error('يجب اختيار الخزنة')
+      if (!['IN', 'OUT', 'TRANSFER'].includes(type)) {
+        throw new Error('نوع الحركة النقدية غير صحيح')
+      }
+      if (type === 'TRANSFER' && (!targetSafeId || targetSafeId === safeId)) {
+        throw new Error('يجب اختيار خزنة مستهدفة مختلفة للتحويل')
+      }
+
+      const oldJournal = await tx.journalEntry.findFirst({
+        where: { reference: `PAY-${payment.receiptNo}` },
+        include: { lines: { include: { chartAccount: true } } },
+      })
+
+      const exchangeRate =
+        currency === 'EGP'
+          ? 1
+          : parseFloat(data.exchangeRate) ||
+            oldJournal?.lines.find(
+              (line) => line.currency === currency && line.exchangeRate > 0
+            )?.exchangeRate ||
+            0
+
+      if (currency !== 'EGP' && exchangeRate <= 0) {
+        throw new Error('يجب إدخال سعر صرف العملة قبل تعديل حركة بعملة أجنبية.')
+      }
+
+      const [safe, targetSafe, customer, vendor] = await Promise.all([
+        tx.safe.findUnique({ where: { id: safeId }, select: { id: true, name: true } }),
+        targetSafeId
+          ? tx.safe.findUnique({
+              where: { id: targetSafeId },
+              select: { id: true, name: true },
+            })
+          : Promise.resolve(null),
+        customerId ? tx.customer.findUnique({ where: { id: customerId } }) : Promise.resolve(null),
+        vendorId ? tx.vendor.findUnique({ where: { id: vendorId } }) : Promise.resolve(null),
+      ])
+
+      if (!safe) throw new Error('الخزنة غير موجودة')
+      if (targetSafeId && !targetSafe) throw new Error('الخزنة المستهدفة غير موجودة')
+      if (customerId && !customer) throw new Error('العميل غير موجود')
+      if (vendorId && !vendor) throw new Error('المورد غير موجود')
+
+      const employeeLine = oldJournal?.lines.find(
+        (line) => line.accountType === 'EMPLOYEE' && line.accountId
+      )
+      const expenseLine = oldJournal?.lines.find(
+        (line) => line.accountType === 'EXPENSE'
+      )
+      const employee = employeeLine?.accountId
+        ? await tx.employee.findUnique({ where: { id: employeeLine.accountId } })
+        : null
+
+      const partyType =
+        type === 'TRANSFER'
+          ? 'EXPENSE'
+          : customer
+            ? 'CUSTOMER'
+            : vendor
+              ? 'VENDOR'
+              : employee
+                ? 'EMPLOYEE'
+                : 'EXPENSE'
+
+      if (type !== 'TRANSFER' && partyType === 'EXPENSE' && type === 'IN') {
+        throw new Error('حركة القبض يجب أن تكون مرتبطة بعميل أو مورد أو موظف.')
+      }
+
+      const updated = await tx.payment.update({
+        where: { id },
+        data: {
+          amount,
+          description,
+          type,
+          currency,
+          safeId,
+          targetSafeId,
+          customerId: customerId || null,
+          vendorId: vendorId || null,
+          createdAt: paymentDate,
+        },
+      })
+
+      // Keep the vendor subledger in sync.
+      if (payment.vendorId || vendorId) {
+        const oldVendorTransaction = payment.vendorId
+          ? await tx.vendorTransaction.findFirst({
+              where: {
+                vendorId: payment.vendorId,
+                OR: [
+                  { reference: `سند دفع #${payment.receiptNo}` },
+                  { reference: `سند استرداد #${payment.receiptNo}` },
+                  {
+                    amount: payment.amount,
+                    description: payment.description,
+                  },
+                ],
+              },
+              orderBy: { createdAt: 'desc' },
+            })
+          : null
+
+        if (oldVendorTransaction && vendorId) {
+          await tx.vendorTransaction.update({
+            where: { id: oldVendorTransaction.id },
+            data: {
+              vendorId,
+              type: type === 'OUT' ? 'PAYMENT' : 'REFUND_IN',
+              amount,
+              reference:
+                type === 'OUT'
+                  ? `سند دفع #${payment.receiptNo}`
+                  : `سند استرداد #${payment.receiptNo}`,
+              description,
+              createdAt: paymentDate,
+            },
+          })
+        } else if (oldVendorTransaction && !vendorId) {
+          await tx.vendorTransaction.delete({ where: { id: oldVendorTransaction.id } })
+        } else if (!oldVendorTransaction && vendorId && type !== 'TRANSFER') {
+          await tx.vendorTransaction.create({
+            data: {
+              vendorId,
+              type: type === 'OUT' ? 'PAYMENT' : 'REFUND_IN',
+              amount,
+              reference:
+                type === 'OUT'
+                  ? `سند دفع #${payment.receiptNo}`
+                  : `سند استرداد #${payment.receiptNo}`,
+              description,
+              userId: payment.userId,
+              createdAt: paymentDate,
+            },
+          })
+        }
+      }
+
+      // Keep the employee subledger in sync when this is an employee payment.
+      if (employee) {
+        const oldEmployeeTransaction = await tx.employeeTransaction.findFirst({
+          where: {
+            employeeId: employee.id,
+            safeId: payment.safeId,
+            amount: payment.type === 'OUT' ? -payment.amount : payment.amount,
+            OR: [
+              { description: payment.description || undefined },
+              {
+                description: (payment.description || '').replace(/^صرف للموظف:\s*/, ''),
+              },
+              { transactionDate: payment.createdAt },
+            ],
+          },
+          orderBy: { createdAt: 'desc' },
+        })
+
+        if (oldEmployeeTransaction) {
+          await tx.employeeTransaction.update({
+            where: { id: oldEmployeeTransaction.id },
+            data: {
+              amount: type === 'OUT' ? -amount : amount,
+              description: (description || '').replace(/^صرف للموظف:\s*/, ''),
+              safeId,
+              transactionDate: paymentDate,
+            },
+          })
+        }
+      }
+
+      await removeAutoEntriesByReferences(tx, [`PAY-${payment.receiptNo}`])
+
+      await postPaymentToLedger(tx, {
+        receiptNo: payment.receiptNo,
+        paymentId: payment.id,
+        type,
+        partyType,
+        partyId: customer?.id || vendor?.id || employee?.id || null,
+        partyName: customer?.name || vendor?.name || employee?.name || null,
+        amount,
+        currency,
+        exchangeRate,
+        safeId,
+        safeName: safe.name,
+        targetSafeId,
+        targetSafeName: targetSafe?.name || null,
+        expenseChartAccountId:
+          data.expenseChartAccountId || expenseLine?.chartAccountId || null,
+        expenseAccountName:
+          data.expenseAccountName || expenseLine?.accountName || null,
+        costCenterId: data.costCenterId || expenseLine?.costCenterId || null,
+        description,
+        date: paymentDate,
+        userId: payment.userId,
+      })
+
+      return updated
     })
+
     revalidatePath('/admin/cash-management')
     revalidatePath('/admin/reports')
+    revalidatePath('/admin/reports/financial')
+    revalidatePath('/admin/journal-entries')
+    revalidatePath('/admin/chart-of-accounts')
+    if (updatedPayment.customerId) {
+      revalidatePath(`/admin/reports/customer/${updatedPayment.customerId}`)
+    }
+    if (updatedPayment.vendorId) {
+      revalidatePath(`/admin/vendors/${updatedPayment.vendorId}`)
+    }
+
     return { success: true }
-  } catch (error) {
-    return { success: false, error: 'Failed to update payment.' }
+  } catch (error: any) {
+    console.error('Failed to update payment:', error)
+    return { success: false, error: error.message || 'Failed to update payment.' }
   }
 }
 
@@ -963,35 +1436,67 @@ export async function deletePayment(id: string) {
       return { success: false, error: 'الحركة النقدية غير موجودة' }
     }
 
+    const linkedDescription = payment.description || ''
+    if (
+      /للأوردر رقم #\d+/.test(linkedDescription) ||
+      /مرتجع #\d+/.test(linkedDescription) ||
+      /استبدال مرتجع #\d+/.test(linkedDescription)
+    ) {
+      return {
+        success: false,
+        error:
+          'لا يمكن حذف حركة مرتبطة بأوردر أو مرتجع من إدارة النقدية. احذف أو عدّل المستند الأصلي.',
+      }
+    }
+
     await prisma.$transaction(async (tx) => {
+      const oldJournal = await tx.journalEntry.findFirst({
+        where: { reference: `PAY-${payment.receiptNo}` },
+        include: { lines: true },
+      })
+      const employeeLine = oldJournal?.lines.find(
+        (line) => line.accountType === 'EMPLOYEE' && line.accountId
+      )
+
       if (payment.vendorId) {
         await tx.vendorTransaction.deleteMany({
           where: {
             vendorId: payment.vendorId,
-            amount: payment.amount,
             OR: [
-              { description: payment.description },
-              { reference: 'سند دفع للمورد' },
-              { reference: 'سند استرداد من مورد' },
               { reference: `سند دفع #${payment.receiptNo}` },
+              { reference: `سند استرداد #${payment.receiptNo}` },
+              {
+                amount: payment.amount,
+                description: payment.description,
+              },
             ],
           },
         })
       }
 
-      if (payment.description && (payment.description.includes('سلفة') || payment.description.includes('راتب'))) {
-        await tx.employeeTransaction.deleteMany({
+      if (employeeLine?.accountId) {
+        const employeeTransaction = await tx.employeeTransaction.findFirst({
           where: {
+            employeeId: employeeLine.accountId,
             safeId: payment.safeId,
-            description: payment.description,
             amount: payment.type === 'OUT' ? -payment.amount : payment.amount,
+            OR: [
+              { description: payment.description || undefined },
+              {
+                description: (payment.description || '').replace(/^صرف للموظف:\s*/, ''),
+              },
+              { transactionDate: payment.createdAt },
+            ],
           },
+          orderBy: { createdAt: 'desc' },
         })
+
+        if (employeeTransaction) {
+          await tx.employeeTransaction.delete({ where: { id: employeeTransaction.id } })
+        }
       }
 
-      // حذف القيد المحاسبي وعكس أثره على شجرة الحسابات
       await removeAutoEntriesByReferences(tx, [`PAY-${payment.receiptNo}`])
-
       await tx.payment.delete({ where: { id } })
     })
 
@@ -1001,6 +1506,7 @@ export async function deletePayment(id: string) {
     if (payment.vendorId) {
       revalidatePath(`/admin/vendors/${payment.vendorId}`)
     }
+    revalidatePath('/admin/employees')
     revalidatePath('/admin/reports/financial')
     revalidatePath('/admin/journal-entries')
     revalidatePath('/admin/chart-of-accounts')
@@ -1011,6 +1517,7 @@ export async function deletePayment(id: string) {
     return { success: false, error: error.message || 'Failed to delete payment.' }
   }
 }
+
 
 // =========================================================================
 // 6. تعديل تاريخ الأوردر والحركات المالية المرتبطة به
@@ -1491,3 +1998,4 @@ export async function recordUnifiedPayment(
     return { success: false, error: error.message || 'فشلت معالجة الحركة النقدية' }
   }
 }
+

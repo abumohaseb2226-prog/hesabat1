@@ -353,6 +353,10 @@ export async function reverseManualJournalEntry(entryId: string) {
 
     if (!entry) return { success: false, error: 'القيد غير موجود' }
     if (entry.status !== 'POSTED') return { success: false, error: 'يمكن عكس القيود المرحلة فقط' }
+    if (entry.reversedById) return { success: false, error: 'هذا القيد تم عكسه بالفعل' }
+    if (entry.reference?.startsWith('REV-')) {
+      return { success: false, error: 'لا يمكن عكس قيد عكسي؛ أنشئ قيداً يدوياً جديداً إذا احتجت إعادة الأثر' }
+    }
     if (entry.sourceType !== 'MANUAL') {
       return {
         success: false,
@@ -395,9 +399,12 @@ export async function reverseManualJournalEntry(entryId: string) {
         },
       })
 
+      // Keep the original entry POSTED. Chart and reports sum POSTED lines,
+      // so the original and its reversal must both remain included to net
+      // to zero. reversedById marks that it has already been reversed.
       await tx.journalEntry.update({
         where: { id: entry.id },
-        data: { status: 'REVERSED', reversedById: reverseEntry.id },
+        data: { reversedById: reverseEntry.id },
       })
 
       await applyManualLinesEffect(
@@ -445,6 +452,7 @@ export async function getJournalEntries(limit = 150) {
         JSON.stringify(
           entries.map((e) => ({
             ...e,
+            status: e.reversedById ? 'REVERSED' : e.status,
             userName: e.user?.name || 'المحاسب',
           }))
         )
@@ -492,3 +500,4 @@ export async function deleteJournalEntry(entryId: string) {
     return { success: false, error: error.message || 'فشل حذف القيد' }
   }
 }
+

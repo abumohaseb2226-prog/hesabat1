@@ -19,6 +19,7 @@ export const ERP_CODES = {
   ASSET_VEHICLES: '120102',
   ASSET_ELECTRONICS: '120103',
   ASSET_FURNITURE: '120104',
+  ACCUMULATED_DEPRECIATION: '120105',
 
   // 2. الخصوم
   VENDORS: '210101',
@@ -54,6 +55,7 @@ export const ERP_CODES = {
   EXP_GENERAL: '520107',
   EXP_DEPRECIATION: '520108',
   EXP_BANK_FEES: '520109',
+  EXP_ASSET_LOSS: '520110',
 } as const
 
 // للتوافق مع أي كود قديم
@@ -673,12 +675,16 @@ export async function postSalesReturnToLedger(
     safeName?: string | null
     cogsAmount: number
     costCenterId?: string | null
+    currency?: string
+    exchangeRate?: number
     date: Date
     userId: string
   }
 ) {
   await ensureStandardChartAccounts(tx)
   const amt = round2(data.refundAmount)
+  const currency = data.currency || 'EGP'
+  const exchangeRate = currency === 'EGP' ? 1 : data.exchangeRate && data.exchangeRate > 0 ? data.exchangeRate : 1
   if (amt <= 0) return
 
   const safeInfo = data.isCash && data.safeId ? await resolveSafeChartAccount(tx, data.safeId, data.safeName) : null
@@ -692,6 +698,8 @@ export async function postSalesReturnToLedger(
       debit: amt,
       credit: 0,
       notes: `مردودات مبيعات إيصال #${data.returnNo}`,
+      currency,
+      exchangeRate,
     },
     safeInfo
       ? {
@@ -704,6 +712,8 @@ export async function postSalesReturnToLedger(
           debit: 0,
           credit: amt,
           notes: `رد نقدية لمرتجع مبيعات #${data.returnNo}`,
+          currency,
+          exchangeRate,
         }
       : {
           accountCode: ERP_CODES.CUSTOMERS,
@@ -714,6 +724,8 @@ export async function postSalesReturnToLedger(
           debit: 0,
           credit: amt,
           notes: `تخفيض مديونية العميل لمرتجع #${data.returnNo}`,
+          currency,
+          exchangeRate,
         },
   ]
 
@@ -1362,5 +1374,886 @@ export async function postSalaryAccrualToLedger(
       { accountCode: ERP_CODES.EXP_SALARIES, accountName: 'رواتب وأجور وحوافز الموظفين', accountType: 'EXPENSE', debit: amt, credit: 0, notes: data.description },
       { accountCode: ERP_CODES.SALARIES_PAYABLE, accountName: `رواتب مستحقة: ${data.employeeName}`, accountType: 'EMPLOYEE', accountId: data.employeeId, debit: 0, credit: amt, notes: 'استحقاق راتب' },
     ],
+  })
+}
+
+
+// =========================================================================
+// Phase 1: Regular sales order posting with split deposits and return lines
+// =========================================================================
+
+export interface SalesDepositSplit {
+  safeId: string
+  safeName?: string | null
+  amount: number // positive = cash received, negative = cash refunded
+}
+
+export interface PostRegularSalesOrderParams {
+  orderId: string
+  orderNo: number
+  customerId: string
+  customerName: string
+  /** Net invoice total after discounts and after deducting negative return lines. */
+  netTotalAmount: number
+  /** Gross value of positive sale lines before discount. */
+  grossSalesAmount: number
+  /** Discount on positive sale lines. */
+  salesDiscountAmount: number
+  /** Gross value of negative return lines before their discount. */
+  salesReturnsGrossAmount: number
+  /** Discount that had been granted on the negative return lines. */
+  salesReturnsDiscountAmount: number
+  depositSplits: SalesDepositSplit[]
+  cogsAmount: number
+  returnedCogsAmount: number
+  currency?: string
+  exchangeRate?: number
+  costCenterId?: string | null
+  date: Date
+  userId: string
+}
+
+/**
+ * Posts a regular (non-bazaar) sales order to the general ledger.
+ *
+ * Journal 1 (ORD-<orderNo>):
+ *   Dr Safes (each positive split) / Customer (net amount still due)
+ *   Dr Sales returns (gross) / Sales discount granted
+ *     Cr Sales revenue (gross)
+ *     Cr Safes (each negative/refund split) / Customer (credit balance)
+ *     Cr Sales discount reversed on returned lines
+ *
+ * Journal 2 (COGS-ORD-<orderNo>):
+ *   Dr COGS / Cr Inventory for sold lines
+ *   Dr Inventory / Cr COGS for returned lines
+ */
+export async function postRegularSalesOrderToLedger(
+  tx: Prisma.TransactionClient,
+  data: PostRegularSalesOrderParams
+) {
+  await ensureStandardChartAccounts(tx)
+
+  const currency = data.currency || 'EGP'
+  const exchangeRate = currency === 'EGP' ? 1 : data.exchangeRate && data.exchangeRate > 0 ? data.exchangeRate : 1
+  const netTotal = round2(data.netTotalAmount)
+  const grossSales = round2(data.grossSalesAmount)
+  const salesDiscount = round2(data.salesDiscountAmount)
+  const returnsGross = round2(data.salesReturnsGrossAmount)
+  const returnsDiscount = round2(data.salesReturnsDiscountAmount)
+  const depositNet = round2((data.depositSplits || []).reduce((sum, split) => sum + (Number(split.amount) || 0), 0))
+  const customerDue = round2(netTotal - depositNet)
+
+  const lines: AccountingLineInput[] = []
+
+  for (const split of data.depositSplits || []) {
+    const amount = round2(split.amount)
+    if (amount === 0 || !split.safeId) continue
+    const safeInfo = await resolveSafeChartAccount(tx, split.safeId, split.safeName)
+    lines.push({
+      chartAccountId: safeInfo.id,
+      accountCode: safeInfo.code,
+      accountName: safeInfo.name,
+      accountType: 'SAFE',
+      accountId: split.safeId,
+      costCenterId: data.costCenterId,
+      debit: amount > 0 ? amount : 0,
+      credit: amount < 0 ? Math.abs(amount) : 0,
+      currency,
+      exchangeRate,
+      notes: amount > 0 ? `تحصيل نقدي أوردر #${data.orderNo}` : `رد نقدي أوردر #${data.orderNo}`,
+    })
+  }
+
+  if (customerDue > 0) {
+    lines.push({
+      accountCode: ERP_CODES.CUSTOMERS,
+      accountName: `عميل: ${data.customerName}`,
+      accountType: 'CUSTOMER',
+      accountId: data.customerId,
+      costCenterId: data.costCenterId,
+      debit: customerDue,
+      credit: 0,
+      currency,
+      exchangeRate,
+      notes: `مبيعات آجلة أوردر #${data.orderNo}`,
+    })
+  } else if (customerDue < 0) {
+    lines.push({
+      accountCode: ERP_CODES.CUSTOMERS,
+      accountName: `عميل: ${data.customerName}`,
+      accountType: 'CUSTOMER',
+      accountId: data.customerId,
+      costCenterId: data.costCenterId,
+      debit: 0,
+      credit: Math.abs(customerDue),
+      currency,
+      exchangeRate,
+      notes: `رصيد دائن للعميل من أوردر #${data.orderNo}`,
+    })
+  }
+
+  if (returnsGross > 0) {
+    lines.push({
+      accountCode: ERP_CODES.SALES_RETURNS,
+      accountName: 'مردودات ومسموحات المبيعات',
+      accountType: 'REVENUE',
+      costCenterId: data.costCenterId,
+      debit: returnsGross,
+      credit: 0,
+      currency,
+      exchangeRate,
+      notes: `أصناف مرتجعة داخل أوردر #${data.orderNo}`,
+    })
+  }
+
+  if (salesDiscount > 0) {
+    lines.push({
+      accountCode: ERP_CODES.SALES_DISCOUNT,
+      accountName: 'خصم مسموح به للعملاء',
+      accountType: 'REVENUE',
+      costCenterId: data.costCenterId,
+      debit: salesDiscount,
+      credit: 0,
+      currency,
+      exchangeRate,
+      notes: `خصم فاتورة #${data.orderNo}`,
+    })
+  }
+
+  if (grossSales > 0) {
+    lines.push({
+      accountCode: ERP_CODES.SALES_SHOWROOM,
+      accountName: 'مبيعات المعرض والجملة',
+      accountType: 'REVENUE',
+      costCenterId: data.costCenterId,
+      debit: 0,
+      credit: grossSales,
+      currency,
+      exchangeRate,
+      notes: `إيراد مبيعات أوردر #${data.orderNo}`,
+    })
+  }
+
+  if (returnsDiscount > 0) {
+    lines.push({
+      accountCode: ERP_CODES.SALES_DISCOUNT,
+      accountName: 'خصم مسموح به للعملاء',
+      accountType: 'REVENUE',
+      costCenterId: data.costCenterId,
+      debit: 0,
+      credit: returnsDiscount,
+      currency,
+      exchangeRate,
+      notes: `عكس خصم أصناف مرتجعة أوردر #${data.orderNo}`,
+    })
+  }
+
+  if (lines.length >= 2) {
+    await createAutoJournalEntry(tx, {
+      date: data.date,
+      description: `فاتورة بيع أوردر #${data.orderNo} للعميل: ${data.customerName}`,
+      reference: `ORD-${data.orderNo}`,
+      sourceType: 'ORDER',
+      sourceId: data.orderId,
+      userId: data.userId,
+      lines,
+    })
+  }
+
+  const cogs = round2(data.cogsAmount)
+  const returnedCogs = round2(data.returnedCogsAmount)
+  const cogsLines: AccountingLineInput[] = []
+
+  if (cogs > 0) {
+    cogsLines.push(
+      {
+        accountCode: ERP_CODES.COGS,
+        accountName: 'تكلفة البضاعة المباعة (COGS)',
+        accountType: 'EXPENSE',
+        costCenterId: data.costCenterId,
+        debit: cogs,
+        credit: 0,
+        currency: 'EGP',
+        exchangeRate: 1,
+        notes: `تكلفة مبيعات أوردر #${data.orderNo}`,
+      },
+      {
+        accountCode: ERP_CODES.INVENTORY_FINISHED,
+        accountName: 'مخزون الإنتاج التام والبضائع',
+        accountType: 'CHART_ACCOUNT',
+        costCenterId: data.costCenterId,
+        debit: 0,
+        credit: cogs,
+        currency: 'EGP',
+        exchangeRate: 1,
+        notes: `خصم بضاعة أوردر #${data.orderNo} من المخزون`,
+      }
+    )
+  }
+
+  if (returnedCogs > 0) {
+    cogsLines.push(
+      {
+        accountCode: ERP_CODES.INVENTORY_FINISHED,
+        accountName: 'مخزون الإنتاج التام والبضائع',
+        accountType: 'CHART_ACCOUNT',
+        costCenterId: data.costCenterId,
+        debit: returnedCogs,
+        credit: 0,
+        currency: 'EGP',
+        exchangeRate: 1,
+        notes: `إرجاع بضاعة أوردر #${data.orderNo} إلى المخزون`,
+      },
+      {
+        accountCode: ERP_CODES.COGS,
+        accountName: 'تكلفة البضاعة المباعة (COGS)',
+        accountType: 'EXPENSE',
+        costCenterId: data.costCenterId,
+        debit: 0,
+        credit: returnedCogs,
+        currency: 'EGP',
+        exchangeRate: 1,
+        notes: `عكس تكلفة أصناف مرتجعة أوردر #${data.orderNo}`,
+      }
+    )
+  }
+
+  if (cogsLines.length >= 2) {
+    await createAutoJournalEntry(tx, {
+      date: data.date,
+      description: `تكلفة البضاعة المباعة لأوردر #${data.orderNo}`,
+      reference: `COGS-ORD-${data.orderNo}`,
+      sourceType: 'ORDER',
+      sourceId: data.orderId,
+      userId: data.userId,
+      lines: cogsLines,
+    })
+  }
+}
+
+// =========================================================================
+// Phase 3: Exchange sale and exchange cash-difference posting
+// =========================================================================
+
+export async function postExchangeSaleToLedger(
+  tx: Prisma.TransactionClient,
+  data: {
+    returnNo: number
+    returnId: string
+    customerId: string
+    customerName: string
+    exchangeAmount: number
+    cogsAmount: number
+    currency?: string
+    exchangeRate?: number
+    date: Date
+    userId: string
+  }
+) {
+  await ensureStandardChartAccounts(tx)
+  const amount = round2(data.exchangeAmount)
+  const currency = data.currency || 'EGP'
+  const exchangeRate = currency === 'EGP' ? 1 : data.exchangeRate && data.exchangeRate > 0 ? data.exchangeRate : 1
+
+  if (amount > 0) {
+    await createAutoJournalEntry(tx, {
+      date: data.date,
+      description: `صرف أصناف بديلة لاستبدال #${data.returnNo} للعميل: ${data.customerName}`,
+      reference: `EXCH-${data.returnNo}`,
+      sourceType: 'SALES_RETURN',
+      sourceId: data.returnId,
+      userId: data.userId,
+      lines: [
+        {
+          accountCode: ERP_CODES.CUSTOMERS,
+          accountName: `عميل: ${data.customerName}`,
+          accountType: 'CUSTOMER',
+          accountId: data.customerId,
+          debit: amount,
+          credit: 0,
+          currency,
+          exchangeRate,
+          notes: `مبيعات استبدال #${data.returnNo}`,
+        },
+        {
+          accountCode: ERP_CODES.SALES_SHOWROOM,
+          accountName: 'مبيعات المعرض والجملة',
+          accountType: 'REVENUE',
+          debit: 0,
+          credit: amount,
+          currency,
+          exchangeRate,
+          notes: `إيراد استبدال #${data.returnNo}`,
+        },
+      ],
+    })
+  }
+
+  const cogs = round2(data.cogsAmount)
+  if (cogs > 0) {
+    await createAutoJournalEntry(tx, {
+      date: data.date,
+      description: `تكلفة البضاعة البديلة لاستبدال #${data.returnNo}`,
+      reference: `COGS-EXCH-${data.returnNo}`,
+      sourceType: 'SALES_RETURN',
+      sourceId: data.returnId,
+      userId: data.userId,
+      lines: [
+        {
+          accountCode: ERP_CODES.COGS,
+          accountName: 'تكلفة البضاعة المباعة (COGS)',
+          accountType: 'EXPENSE',
+          debit: cogs,
+          credit: 0,
+          currency: 'EGP',
+          exchangeRate: 1,
+        },
+        {
+          accountCode: ERP_CODES.INVENTORY_FINISHED,
+          accountName: 'مخزون الإنتاج التام والبضائع',
+          accountType: 'CHART_ACCOUNT',
+          debit: 0,
+          credit: cogs,
+          currency: 'EGP',
+          exchangeRate: 1,
+        },
+      ],
+    })
+  }
+}
+
+export async function postExchangeDifferenceToLedger(
+  tx: Prisma.TransactionClient,
+  data: {
+    returnNo: number
+    returnId: string
+    customerId: string
+    customerName: string
+    safeId: string
+    safeName?: string | null
+    differenceAmount: number // positive = customer pays, negative = customer is refunded
+    currency?: string
+    exchangeRate?: number
+    date: Date
+    userId: string
+  }
+) {
+  const difference = round2(data.differenceAmount)
+  if (difference === 0 || !data.safeId) return
+
+  await ensureStandardChartAccounts(tx)
+  const safeInfo = await resolveSafeChartAccount(tx, data.safeId, data.safeName)
+  const amount = Math.abs(difference)
+  const currency = data.currency || 'EGP'
+  const exchangeRate = currency === 'EGP' ? 1 : data.exchangeRate && data.exchangeRate > 0 ? data.exchangeRate : 1
+
+  await createAutoJournalEntry(tx, {
+    date: data.date,
+    description: `تسوية فرق نقدي لاستبدال #${data.returnNo}`,
+    reference: `EXCH-PAY-${data.returnNo}`,
+    sourceType: 'SALES_RETURN',
+    sourceId: data.returnId,
+    userId: data.userId,
+    lines:
+      difference > 0
+        ? [
+            {
+              chartAccountId: safeInfo.id,
+              accountCode: safeInfo.code,
+              accountName: safeInfo.name,
+              accountType: 'SAFE',
+              accountId: data.safeId,
+              debit: amount,
+              credit: 0,
+              currency,
+              exchangeRate,
+              notes: `تحصيل فرق استبدال #${data.returnNo}`,
+            },
+            {
+              accountCode: ERP_CODES.CUSTOMERS,
+              accountName: `عميل: ${data.customerName}`,
+              accountType: 'CUSTOMER',
+              accountId: data.customerId,
+              debit: 0,
+              credit: amount,
+              currency,
+              exchangeRate,
+              notes: `تسوية فرق استبدال #${data.returnNo}`,
+            },
+          ]
+        : [
+            {
+              accountCode: ERP_CODES.CUSTOMERS,
+              accountName: `عميل: ${data.customerName}`,
+              accountType: 'CUSTOMER',
+              accountId: data.customerId,
+              debit: amount,
+              credit: 0,
+              currency,
+              exchangeRate,
+              notes: `تسوية فرق استبدال #${data.returnNo}`,
+            },
+            {
+              chartAccountId: safeInfo.id,
+              accountCode: safeInfo.code,
+              accountName: safeInfo.name,
+              accountType: 'SAFE',
+              accountId: data.safeId,
+              debit: 0,
+              credit: amount,
+              currency,
+              exchangeRate,
+              notes: `رد فرق استبدال #${data.returnNo}`,
+            },
+          ],
+  })
+}
+
+// =========================================================================
+// Phase 4: Employee salary payment / advance posting
+// =========================================================================
+
+export async function postEmployeePaymentToLedger(
+  tx: Prisma.TransactionClient,
+  data: {
+    receiptNo: number
+    paymentId: string
+    employeeId: string
+    employeeName: string
+    amount: number
+    payableAmount: number
+    advanceAmount: number
+    safeId: string
+    safeName?: string | null
+    description?: string | null
+    date: Date
+    userId: string
+  }
+) {
+  await ensureStandardChartAccounts(tx)
+  const amount = round2(data.amount)
+  const payableAmount = round2(data.payableAmount)
+  const advanceAmount = round2(data.advanceAmount)
+  if (amount <= 0) return
+
+  const safeInfo = await resolveSafeChartAccount(tx, data.safeId, data.safeName)
+  const lines: AccountingLineInput[] = []
+
+  if (payableAmount > 0) {
+    lines.push({
+      accountCode: ERP_CODES.SALARIES_PAYABLE,
+      accountName: `رواتب مستحقة: ${data.employeeName}`,
+      accountType: 'EMPLOYEE',
+      accountId: data.employeeId,
+      debit: payableAmount,
+      credit: 0,
+      currency: 'EGP',
+      exchangeRate: 1,
+      notes: data.description || 'صرف راتب مستحق',
+    })
+  }
+
+  if (advanceAmount > 0) {
+    lines.push({
+      accountCode: ERP_CODES.EMPLOYEE_ADVANCES,
+      accountName: `ذمم/سلف موظف: ${data.employeeName}`,
+      accountType: 'EMPLOYEE',
+      accountId: data.employeeId,
+      debit: advanceAmount,
+      credit: 0,
+      currency: 'EGP',
+      exchangeRate: 1,
+      notes: data.description || 'سلفة موظف',
+    })
+  }
+
+  lines.push({
+    chartAccountId: safeInfo.id,
+    accountCode: safeInfo.code,
+    accountName: safeInfo.name,
+    accountType: 'SAFE',
+    accountId: data.safeId,
+    debit: 0,
+    credit: amount,
+    currency: 'EGP',
+    exchangeRate: 1,
+    notes: `صرف نقدية للموظف: ${data.employeeName}`,
+  })
+
+  await createAutoJournalEntry(tx, {
+    date: data.date,
+    description: data.description || `صرف للموظف: ${data.employeeName}`,
+    reference: `PAY-${data.receiptNo}`,
+    sourceType: 'PAYMENT',
+    sourceId: data.paymentId,
+    userId: data.userId,
+    lines,
+  })
+}
+
+// =========================================================================
+// Phase 5: Opening balances, manual vendor purchases, inventory adjustments
+// =========================================================================
+
+export async function postOpeningBalanceToLedger(
+  tx: Prisma.TransactionClient,
+  data: {
+    reference: string
+    sourceId: string
+    description: string
+    accountCode: string
+    accountName: string
+    accountType: AccountingLineInput['accountType']
+    accountId?: string | null
+    chartAccountId?: string | null
+    amount: number
+    balanceType: 'DEBIT' | 'CREDIT'
+    currency?: string
+    exchangeRate?: number
+    date: Date
+    userId: string
+  }
+) {
+  const amount = round2(Math.abs(data.amount))
+  if (amount <= 0) return
+  await ensureStandardChartAccounts(tx)
+  const currency = data.currency || 'EGP'
+  const exchangeRate = currency === 'EGP' ? 1 : data.exchangeRate && data.exchangeRate > 0 ? data.exchangeRate : 1
+
+  const accountLine: AccountingLineInput = {
+    chartAccountId: data.chartAccountId || null,
+    accountCode: data.accountCode,
+    accountName: data.accountName,
+    accountType: data.accountType,
+    accountId: data.accountId || null,
+    debit: data.balanceType === 'DEBIT' ? amount : 0,
+    credit: data.balanceType === 'CREDIT' ? amount : 0,
+    currency,
+    exchangeRate,
+    notes: data.description,
+  }
+  const openingLine: AccountingLineInput = {
+    accountCode: ERP_CODES.RETAINED_EARNINGS,
+    accountName: 'أرباح وخسائر مرحلة / أرصدة افتتاحية',
+    accountType: 'CHART_ACCOUNT',
+    debit: data.balanceType === 'CREDIT' ? amount : 0,
+    credit: data.balanceType === 'DEBIT' ? amount : 0,
+    currency,
+    exchangeRate,
+    notes: 'مقابل رصيد افتتاحي',
+  }
+
+  await createAutoJournalEntry(tx, {
+    date: data.date,
+    description: data.description,
+    reference: data.reference,
+    sourceType: 'OPENING_BALANCE',
+    sourceId: data.sourceId,
+    userId: data.userId,
+    lines: [accountLine, openingLine],
+  })
+}
+
+export async function postManualVendorPurchaseToLedger(
+  tx: Prisma.TransactionClient,
+  data: {
+    transactionId: string
+    vendorId: string
+    vendorName: string
+    amount: number
+    description?: string | null
+    date: Date
+    userId: string
+  }
+) {
+  const amount = round2(Math.abs(data.amount))
+  if (amount <= 0) return
+  await ensureStandardChartAccounts(tx)
+
+  await createAutoJournalEntry(tx, {
+    date: data.date,
+    description: data.description || `فاتورة شراء يدوية من المورد: ${data.vendorName}`,
+    reference: `VPUR-${data.transactionId}`,
+    sourceType: 'PURCHASE',
+    sourceId: data.transactionId,
+    userId: data.userId,
+    lines: [
+      {
+        accountCode: ERP_CODES.INVENTORY_FINISHED,
+        accountName: 'مخزون الإنتاج التام والبضائع',
+        accountType: 'CHART_ACCOUNT',
+        debit: amount,
+        credit: 0,
+        currency: 'EGP',
+        exchangeRate: 1,
+        notes: data.description || 'شراء بضاعة من مورد',
+      },
+      {
+        accountCode: ERP_CODES.VENDORS,
+        accountName: `مورد: ${data.vendorName}`,
+        accountType: 'VENDOR',
+        accountId: data.vendorId,
+        debit: 0,
+        credit: amount,
+        currency: 'EGP',
+        exchangeRate: 1,
+        notes: data.description || 'مستحقات مورد عن فاتورة شراء',
+      },
+    ],
+  })
+}
+
+export async function postInventoryAdjustmentToLedger(
+  tx: Prisma.TransactionClient,
+  data: {
+    reference: string
+    sourceId: string
+    description: string
+    amount: number // positive = inventory increase, negative = decrease
+    counterpart: 'OPENING' | 'SURPLUS_SHORTAGE'
+    date: Date
+    userId: string
+  }
+) {
+  const signedAmount = round2(data.amount)
+  if (signedAmount === 0) return
+  await ensureStandardChartAccounts(tx)
+  const amount = Math.abs(signedAmount)
+  const isIncrease = signedAmount > 0
+
+  const counterpartLine: AccountingLineInput =
+    data.counterpart === 'OPENING'
+      ? {
+          accountCode: ERP_CODES.RETAINED_EARNINGS,
+          accountName: 'أرباح وخسائر مرحلة / أرصدة افتتاحية',
+          accountType: 'CHART_ACCOUNT',
+          debit: isIncrease ? 0 : amount,
+          credit: isIncrease ? amount : 0,
+          currency: 'EGP',
+          exchangeRate: 1,
+          notes: 'مقابل تسوية مخزون افتتاحية',
+        }
+      : isIncrease
+        ? {
+            accountCode: ERP_CODES.OTHER_REVENUE_SURPLUS,
+            accountName: 'إيرادات أخرى وفائض مخزون',
+            accountType: 'REVENUE',
+            debit: 0,
+            credit: amount,
+            currency: 'EGP',
+            exchangeRate: 1,
+            notes: 'فائض تسوية مخزون',
+          }
+        : {
+            accountCode: ERP_CODES.INVENTORY_SHORTAGE,
+            accountName: 'عجز وتسويات مخزون',
+            accountType: 'EXPENSE',
+            debit: amount,
+            credit: 0,
+            currency: 'EGP',
+            exchangeRate: 1,
+            notes: 'عجز تسوية مخزون',
+          }
+
+  await createAutoJournalEntry(tx, {
+    date: data.date,
+    description: data.description,
+    reference: data.reference,
+    sourceType: 'INVENTORY_ADJUSTMENT',
+    sourceId: data.sourceId,
+    userId: data.userId,
+    lines: [
+      {
+        accountCode: ERP_CODES.INVENTORY_FINISHED,
+        accountName: 'مخزون الإنتاج التام والبضائع',
+        accountType: 'CHART_ACCOUNT',
+        debit: isIncrease ? amount : 0,
+        credit: isIncrease ? 0 : amount,
+        currency: 'EGP',
+        exchangeRate: 1,
+        notes: data.description,
+      },
+      counterpartLine,
+    ],
+  })
+}
+
+// =========================================================================
+// Phase 6: Fixed-asset depreciation and disposal
+// =========================================================================
+
+export function fixedAssetAccountCode(category: string) {
+  if (category.includes('سيار')) return ERP_CODES.ASSET_VEHICLES
+  if (category.includes('إلكترون')) return ERP_CODES.ASSET_ELECTRONICS
+  if (category.includes('أثاث')) return ERP_CODES.ASSET_FURNITURE
+  return ERP_CODES.ASSET_MACHINERY
+}
+
+export async function postDepreciationToLedger(
+  tx: Prisma.TransactionClient,
+  data: {
+    assetId: string
+    assetCode: string
+    assetName: string
+    amount: number
+    reference: string
+    date: Date
+    userId: string
+  }
+) {
+  const amount = round2(data.amount)
+  if (amount <= 0) return null
+  await ensureStandardChartAccounts(tx)
+
+  return createAutoJournalEntry(tx, {
+    date: data.date,
+    description: `إهلاك أصل ثابت: ${data.assetName} (${data.assetCode})`,
+    reference: data.reference,
+    sourceType: 'DEPRECIATION',
+    sourceId: data.assetId,
+    userId: data.userId,
+    lines: [
+      {
+        accountCode: ERP_CODES.EXP_DEPRECIATION,
+        accountName: 'مصروف إهلاك الأصول الثابتة',
+        accountType: 'EXPENSE',
+        debit: amount,
+        credit: 0,
+        currency: 'EGP',
+        exchangeRate: 1,
+        notes: `إهلاك ${data.assetCode}`,
+      },
+      {
+        accountCode: ERP_CODES.ACCUMULATED_DEPRECIATION,
+        accountName: 'مجمع إهلاك الأصول الثابتة',
+        accountType: 'CHART_ACCOUNT',
+        debit: 0,
+        credit: amount,
+        currency: 'EGP',
+        exchangeRate: 1,
+        notes: `مجمع إهلاك ${data.assetCode}`,
+      },
+    ],
+  })
+}
+
+export async function postAssetDisposalToLedger(
+  tx: Prisma.TransactionClient,
+  data: {
+    assetId: string
+    assetCode: string
+    assetName: string
+    category: string
+    purchaseCost: number
+    currentValue: number
+    saleAmount: number
+    safeId?: string | null
+    safeName?: string | null
+    bankAccountId?: string | null
+    bankName?: string | null
+    date: Date
+    userId: string
+  }
+) {
+  await ensureStandardChartAccounts(tx)
+  const cost = round2(data.purchaseCost)
+  const bookValue = round2(Math.max(0, data.currentValue))
+  const accumulated = round2(Math.max(0, cost - bookValue))
+  const saleAmount = round2(Math.max(0, data.saleAmount))
+  const gainLoss = round2(saleAmount - bookValue)
+  const lines: AccountingLineInput[] = []
+
+  if (accumulated > 0) {
+    lines.push({
+      accountCode: ERP_CODES.ACCUMULATED_DEPRECIATION,
+      accountName: 'مجمع إهلاك الأصول الثابتة',
+      accountType: 'CHART_ACCOUNT',
+      debit: accumulated,
+      credit: 0,
+      currency: 'EGP',
+      exchangeRate: 1,
+      notes: `إقفال مجمع إهلاك ${data.assetCode}`,
+    })
+  }
+
+  if (saleAmount > 0) {
+    if (data.safeId) {
+      const safe = await resolveSafeChartAccount(tx, data.safeId, data.safeName)
+      lines.push({
+        chartAccountId: safe.id,
+        accountCode: safe.code,
+        accountName: safe.name,
+        accountType: 'SAFE',
+        accountId: data.safeId,
+        debit: saleAmount,
+        credit: 0,
+        currency: 'EGP',
+        exchangeRate: 1,
+        notes: `حصيلة بيع أصل ${data.assetCode}`,
+      })
+    } else if (data.bankAccountId) {
+      const bank = await resolveBankChartAccount(tx, data.bankAccountId, data.bankName)
+      lines.push({
+        chartAccountId: bank.id,
+        accountCode: bank.code,
+        accountName: bank.name,
+        accountType: 'BANK',
+        accountId: data.bankAccountId,
+        debit: saleAmount,
+        credit: 0,
+        currency: 'EGP',
+        exchangeRate: 1,
+        notes: `حصيلة بيع أصل ${data.assetCode}`,
+      })
+    } else {
+      throw new Error('يجب اختيار خزنة أو حساب بنكي لحصيلة بيع الأصل')
+    }
+  }
+
+  if (gainLoss < 0) {
+    lines.push({
+      accountCode: ERP_CODES.EXP_ASSET_LOSS,
+      accountName: 'خسائر بيع واستبعاد أصول ثابتة',
+      accountType: 'EXPENSE',
+      debit: Math.abs(gainLoss),
+      credit: 0,
+      currency: 'EGP',
+      exchangeRate: 1,
+      notes: `خسارة استبعاد ${data.assetCode}`,
+    })
+  }
+
+  lines.push({
+    accountCode: fixedAssetAccountCode(data.category),
+    accountName: `${data.category} (${data.assetName})`,
+    accountType: 'CHART_ACCOUNT',
+    debit: 0,
+    credit: cost,
+    currency: 'EGP',
+    exchangeRate: 1,
+    notes: `استبعاد أصل ${data.assetCode}`,
+  })
+
+  if (gainLoss > 0) {
+    lines.push({
+      accountCode: ERP_CODES.OTHER_REVENUE_SURPLUS,
+      accountName: 'إيرادات أخرى وأرباح بيع أصول',
+      accountType: 'REVENUE',
+      debit: 0,
+      credit: gainLoss,
+      currency: 'EGP',
+      exchangeRate: 1,
+      notes: `ربح بيع ${data.assetCode}`,
+    })
+  }
+
+  return createAutoJournalEntry(tx, {
+    date: data.date,
+    description: `بيع / استبعاد أصل ثابت: ${data.assetName} (${data.assetCode})`,
+    reference: `DISP-${data.assetCode}`,
+    sourceType: 'ASSET_DISPOSAL',
+    sourceId: data.assetId,
+    userId: data.userId,
+    lines,
   })
 }

@@ -2,6 +2,15 @@
 import { PrismaClient } from "@prisma/client";
 import { revalidatePath } from "next/cache";
 import bcrypt from "bcryptjs";
+import {
+  postRegularSalesOrderToLedger,
+  postSalesReturnToLedger,
+  postExchangeSaleToLedger,
+  postExchangeDifferenceToLedger,
+  postPaymentToLedger,
+  postEmployeePaymentToLedger,
+  postSalaryAccrualToLedger,
+} from "@/lib/accounting-engine";
 
 const prisma = new PrismaClient();
 
@@ -207,191 +216,332 @@ export async function getAdminStockAlerts() {
 // ==========================================
 
 export async function createOrder(data: any, userId: string) {
-  const { customerId, items, total, deposit, depositSplits, voucherAmount, currency, notes, createdAt } = data;
+  const {
+    customerId,
+    warehouseId,
+    items,
+    total,
+    deposit,
+    depositSplits,
+    voucherAmount,
+    currency,
+    exchangeRate,
+    notes,
+    createdAt,
+  } = data;
 
-  // التحقق من الـ splits لو فيه عربون أو مرتجع
-  if (deposit !== 0) {
+  const depositAmount = parseFloat(deposit) || 0;
+  const orderCurrency = currency || "EGP";
+  const orderExchangeRate = orderCurrency === "EGP" ? 1 : parseFloat(exchangeRate) || 0;
+
+  if (!customerId) {
+    return { success: false, error: "يرجى اختيار العميل." };
+  }
+
+  if (!warehouseId) {
+    return { success: false, error: "يرجى اختيار مخزن الصرف / التسليم." };
+  }
+
+  if (!items || items.length === 0) {
+    return { success: false, error: "لا توجد أصناف في الأوردر." };
+  }
+
+  if (orderCurrency !== "EGP" && orderExchangeRate <= 0) {
+    return {
+      success: false,
+      error: "يجب إدخال سعر صرف العملة قبل حفظ أوردر بعملة غير الجنيه المصري.",
+    };
+  }
+
+  if (depositAmount !== 0) {
     if (!depositSplits || depositSplits.length === 0) {
-      return { success: false, error: 'عند وجود حركة نقدية، يجب تحديد الخزنة.' };
+      return { success: false, error: "عند وجود حركة نقدية، يجب تحديد الخزنة." };
     }
-    const splitsTotal = depositSplits.reduce((sum: number, s: any) => sum + (parseFloat(s.amount) || 0), 0);
-    if (Math.abs(splitsTotal - deposit) > 0.01) {
-      return { success: false, error: 'مجموع تقسيمات المبلغ لا يساوي القيمة الإجمالية للحركة النقدية.' };
+
+    const splitsTotal = depositSplits.reduce(
+      (sum: number, split: any) => sum + (parseFloat(split.amount) || 0),
+      0
+    );
+
+    if (Math.abs(splitsTotal - depositAmount) > 0.01) {
+      return {
+        success: false,
+        error: "مجموع تقسيمات المبلغ لا يساوي القيمة الإجمالية للحركة النقدية.",
+      };
+    }
+
+    if (depositSplits.some((split: any) => !split.safeId)) {
+      return { success: false, error: "يجب اختيار خزنة لكل تقسيمة." };
     }
   }
 
+  const round2 = (value: number) => Math.round((Number(value) || 0) * 100) / 100;
   const productQuantities = new Map<string, number>();
   const allVariants: any[] = [];
 
   for (const cartItem of items) {
-    for (const variant of cartItem.variants) {
-      const requestedPieces = variant.quantity * PIECES_PER_UNIT;
+    for (const variant of cartItem.variants || []) {
+      const quantity = Number(variant.quantity) || 0;
+      if (quantity === 0) continue;
+
       productQuantities.set(
         variant.productId,
-        (productQuantities.get(variant.productId) || 0) + requestedPieces,
+        (productQuantities.get(variant.productId) || 0) + quantity * PIECES_PER_UNIT
       );
-      allVariants.push(variant);
+      allVariants.push({ ...variant, quantity });
     }
   }
 
+  if (allVariants.length === 0) {
+    return { success: false, error: "لا توجد كميات صالحة في الأوردر." };
+  }
+
   const productIds = Array.from(productQuantities.keys());
+  const orderDate = createdAt ? new Date(createdAt) : new Date();
 
   try {
-    const products = await prisma.product.findMany({
-      where: { id: { in: productIds } },
-    });
-
-    const productMap = new Map(products.map((p) => [p.id, p]));
-    const insufficientStockItems: any[] = [];
-
-    for (const productId of productIds) {
-      const product = productMap.get(productId);
-      const requestedPieces = productQuantities.get(productId)!;
-
-      if (!product) {
-        throw new Error(`الصنف بالمعرف ${productId} غير موجود.`);
-      }
-      if (product.status !== "OPEN" && product.currentStock < requestedPieces) {
-        insufficientStockItems.push({
-          productId: product.id,
-          modelNo: product.modelNo,
-          color: product.color,
-          availableStock: Math.floor(product.currentStock / PIECES_PER_UNIT),
-          requestedQty: Math.floor(requestedPieces / PIECES_PER_UNIT),
-        });
-      }
-    }
-
-    if (insufficientStockItems.length > 0) {
-      return {
-        success: false,
-        error: "يوجد أصناف في السلة غير متاحة بالمخزون أو كميتها لا تكفي.",
-        insufficientStockItems: insufficientStockItems,
-      };
-    }
-
     const result = await prisma.$transaction(
       async (tx) => {
+        const [customer, warehouse, products, safes] = await Promise.all([
+          tx.customer.findUnique({ where: { id: customerId } }),
+          tx.warehouse.findUnique({ where: { id: warehouseId } }),
+          tx.product.findMany({ where: { id: { in: productIds } } }),
+          depositSplits?.length
+            ? tx.safe.findMany({
+                where: { id: { in: depositSplits.map((split: any) => split.safeId) } },
+                select: { id: true, name: true },
+              })
+            : Promise.resolve([]),
+        ]);
+
+        if (!customer) throw new Error("العميل غير موجود.");
+        if (!warehouse) throw new Error("مخزن الصرف غير موجود.");
+
+        const productMap = new Map(products.map((product) => [product.id, product]));
+        const safeNameMap = new Map(safes.map((safe) => [safe.id, safe.name]));
+
+        for (const split of depositSplits || []) {
+          if ((parseFloat(split.amount) || 0) !== 0 && !safeNameMap.has(split.safeId)) {
+            throw new Error("إحدى الخزنات المختارة غير موجودة.");
+          }
+        }
+
+        const insufficientStockItems: any[] = [];
+
+        for (const productId of productIds) {
+          const product = productMap.get(productId);
+          const requestedPieces = productQuantities.get(productId)!;
+
+          if (!product) {
+            throw new Error(`الصنف بالمعرف ${productId} غير موجود.`);
+          }
+
+          if (product.status !== "OPEN" && product.currentStock < requestedPieces) {
+            insufficientStockItems.push({
+              productId: product.id,
+              modelNo: product.modelNo,
+              color: product.color,
+              availableStock: Math.floor(product.currentStock / PIECES_PER_UNIT),
+              requestedQty: Math.floor(requestedPieces / PIECES_PER_UNIT),
+            });
+          }
+        }
+
+        if (insufficientStockItems.length > 0) {
+          const error: any = new Error("يوجد أصناف في السلة غير متاحة بالمخزون أو كميتها لا تكفي.");
+          error.insufficientStockItems = insufficientStockItems;
+          throw error;
+        }
+
+        let grossSalesAmount = 0;
+        let salesDiscountAmount = 0;
+        let salesReturnsGrossAmount = 0;
+        let salesReturnsDiscountAmount = 0;
+        let netTotalAmount = 0;
+        let cogsAmount = 0;
+        let returnedCogsAmount = 0;
+
+        const orderItemsData = allVariants.map((variant) => {
+          const product = productMap.get(variant.productId)!;
+          const quantity = Number(variant.quantity) || 0;
+          const finalPrice = Number(variant.price) || 0;
+          const discountPercent = Number(variant.discountPercent) || 0;
+          const basePrice =
+            discountPercent > 0 && discountPercent < 100
+              ? finalPrice / (1 - discountPercent / 100)
+              : discountPercent >= 100
+                ? product.price
+                : finalPrice;
+
+          const grossLineAmount = Math.abs(quantity) * basePrice;
+          const netLineAmount = Math.abs(quantity) * finalPrice;
+          const discountLineAmount = Math.max(0, grossLineAmount - netLineAmount);
+          const lineCogs = Math.abs(quantity) * (Number(product.cost) || 0);
+
+          if (quantity > 0) {
+            grossSalesAmount += grossLineAmount;
+            salesDiscountAmount += discountLineAmount;
+            netTotalAmount += netLineAmount;
+            cogsAmount += lineCogs;
+          } else {
+            salesReturnsGrossAmount += grossLineAmount;
+            salesReturnsDiscountAmount += discountLineAmount;
+            netTotalAmount -= netLineAmount;
+            returnedCogsAmount += lineCogs;
+          }
+
+          return {
+            productId: variant.productId,
+            quantity,
+            price: round2(basePrice),
+            discountPercent,
+          };
+        });
+
+        grossSalesAmount = round2(grossSalesAmount);
+        salesDiscountAmount = round2(salesDiscountAmount);
+        salesReturnsGrossAmount = round2(salesReturnsGrossAmount);
+        salesReturnsDiscountAmount = round2(salesReturnsDiscountAmount);
+        netTotalAmount = round2(netTotalAmount);
+        cogsAmount = round2(cogsAmount);
+        returnedCogsAmount = round2(returnedCogsAmount);
+
+        const clientTotal = parseFloat(total);
+        if (!Number.isNaN(clientTotal) && Math.abs(clientTotal - netTotalAmount) > 0.05) {
+          throw new Error(
+            `إجمالي الأوردر غير متطابق: المرسل ${clientTotal.toFixed(2)} والمحسوب ${netTotalAmount.toFixed(2)}.`
+          );
+        }
+
         const order = await tx.order.create({
           data: {
             userId,
             customerId,
-            totalAmount: total,
-            deposit: deposit || 0,
-            currency: currency || "EGP",
-            notes: notes,
-            safeId: null, // تم إزالة المنطق الخاطئ من هنا
-            createdAt: createdAt ? new Date(createdAt) : new Date(),
+            warehouseId,
+            totalAmount: netTotalAmount,
+            deposit: depositAmount,
+            discount: round2(salesDiscountAmount - salesReturnsDiscountAmount),
+            currency: orderCurrency,
+            notes,
+            safeId:
+              depositSplits?.length === 1 && (parseFloat(depositSplits[0].amount) || 0) !== 0
+                ? depositSplits[0].safeId
+                : null,
+            createdAt: orderDate,
           },
           include: { customer: true },
         });
 
-        const orderItemsData = allVariants.map((variant) => {
-            const discount = variant.discountPercent || 0;
-            // Reverse calculate the base price from the final price sent by the client
-            const basePrice = (discount > 0 && discount < 100)
-              ? variant.price / (1 - discount / 100)
-              : variant.price;
-      
-            return {
-              orderId: order.id,
-              productId: variant.productId,
-              quantity: variant.quantity,
-              price: basePrice, // Save the correct base price
-              discountPercent: discount,
-            };
+        await tx.orderItem.createMany({
+          data: orderItemsData.map((item) => ({ ...item, orderId: order.id })),
         });
 
-        await tx.orderItem.createMany({ data: orderItemsData });
+        // Update both the general stock and the selected warehouse stock.
+        for (const [productId, netQuantity] of productQuantities.entries()) {
+          await tx.product.update({
+            where: { id: productId },
+            data: { currentStock: { decrement: netQuantity } },
+          });
 
-        // ✅ تحديث المخزون مع دعم الكميات السالبة (مرتجع)
-        for (const item of items) {
-          for (const variant of item.variants) {
-            const qty = variant.quantity;
-            
-            if (qty > 0) {
-              // بيع عادي - خصم من المخزون
-              await tx.product.update({
-                where: { id: variant.productId },
-                data: {
-                  currentStock: { decrement: qty },
-                },
-              });
-            } else if (qty < 0) {
-              // مرتجع - إضافة للمخزون
-              await tx.product.update({
-                where: { id: variant.productId },
-                data: {
-                  currentStock: { increment: Math.abs(qty) },
-                },
-              });
-            }
-            // لو qty === 0، لا تفعل شيئاً
-          }
-        }
-
-        // إنشاء سندات الدفع/الاسترداد لكل split
-        if (deposit !== 0 && depositSplits && depositSplits.length > 0) {
-          for (const split of depositSplits) {
-            const splitAmount = parseFloat(split.amount) || 0;
-            if (splitAmount === 0) continue;
-
-            if (splitAmount > 0) {
-              await tx.payment.create({
-                data: {
-                  type: 'PAYMENT_COLLECTION',
-                  amount: splitAmount,
-                  currency: currency || 'EGP',
-                  safeId: split.safeId,
-                  userId: userId,
-                  customerId: customerId,
-                  description: `تحصيل دفعة للأوردر رقم #${order.orderNo} للعميل: ${order.customer.name}`,
-                },
-              });
-            } else { // splitAmount < 0
-              await tx.payment.create({
-                data: {
-                  type: 'OUT',
-                  amount: Math.abs(splitAmount),
-                  currency: currency || 'EGP',
-                  safeId: split.safeId,
-                  userId: userId,
-                  customerId: customerId,
-                  description: `مرتجع نقدي للأوردر رقم #${order.orderNo} للعميل: ${order.customer.name}`,
-                },
-              });
-            }
-          }
-        }
-
-        // إنشاء سند القسيمة (ظاهري فقط - للحسابات)
-        if (voucherAmount > 0) {
-          await tx.payment.create({
-            data: {
-              type: 'VOUCHER',
-              amount: parseFloat(voucherAmount),
-              currency: currency || 'EGP',
-              safeId: null,
-              userId: userId,
-              customerId: customerId,
-              description: `قسيمة مشتريات للأوردر رقم #${order.orderNo} - خصم ظاهري`,
+          await tx.warehouseStock.upsert({
+            where: {
+              warehouseId_productId: {
+                warehouseId,
+                productId,
+              },
+            },
+            update: {
+              quantity: { decrement: netQuantity },
+            },
+            create: {
+              warehouseId,
+              productId,
+              quantity: -netQuantity,
             },
           });
         }
 
+        const normalizedSplits = (depositSplits || [])
+          .map((split: any) => ({
+            safeId: split.safeId,
+            safeName: safeNameMap.get(split.safeId) || null,
+            amount: round2(parseFloat(split.amount) || 0),
+          }))
+          .filter((split: any) => split.amount !== 0);
+
+        for (const split of normalizedSplits) {
+          await tx.payment.create({
+            data: {
+              type: split.amount > 0 ? "PAYMENT_COLLECTION" : "OUT",
+              amount: Math.abs(split.amount),
+              currency: orderCurrency,
+              safeId: split.safeId,
+              userId,
+              customerId,
+              description:
+                split.amount > 0
+                  ? `تحصيل دفعة للأوردر رقم #${order.orderNo} للعميل: ${customer.name}`
+                  : `مرتجع نقدي للأوردر رقم #${order.orderNo} للعميل: ${customer.name}`,
+              createdAt: orderDate,
+            },
+          });
+        }
+
+        // Voucher remains an informational payment in Phase 1.
+        // Its accounting treatment will be decided in a later phase.
+        if ((parseFloat(voucherAmount) || 0) > 0) {
+          await tx.payment.create({
+            data: {
+              type: "VOUCHER",
+              amount: parseFloat(voucherAmount),
+              currency: orderCurrency,
+              safeId: null,
+              userId,
+              customerId,
+              description: `قسيمة مشتريات للأوردر رقم #${order.orderNo} - خصم ظاهري`,
+              createdAt: orderDate,
+            },
+          });
+        }
+
+        // Post the sale and its COGS to the chart of accounts in the same transaction.
+        await postRegularSalesOrderToLedger(tx, {
+          orderId: order.id,
+          orderNo: order.orderNo,
+          customerId,
+          customerName: customer.name,
+          netTotalAmount,
+          grossSalesAmount,
+          salesDiscountAmount,
+          salesReturnsGrossAmount,
+          salesReturnsDiscountAmount,
+          depositSplits: normalizedSplits,
+          cogsAmount,
+          returnedCogsAmount,
+          currency: orderCurrency,
+          exchangeRate: orderExchangeRate,
+          date: orderDate,
+          userId,
+        });
+
         return order;
       },
       {
-        maxWait: 15000, // Wait 15s for the transaction to start
-        timeout: 90000, // Allow 90s for the whole transaction to complete for large orders
-      },
+        maxWait: 15000,
+        timeout: 90000,
+      }
     );
 
     revalidatePath("/");
     revalidatePath("/admin/products");
     revalidatePath("/admin/notifications");
     revalidatePath("/orders/list");
-    revalidatePath("/admin/cash-management"); // Revalidate the cash management page
+    revalidatePath("/admin/cash-management");
+    revalidatePath("/admin/warehouses");
+    revalidatePath("/admin/chart-of-accounts");
+    revalidatePath("/admin/journal-entries");
+    revalidatePath("/admin/reports/financial");
+    revalidatePath(`/admin/reports/customer/${customerId}`);
 
     return { success: true, data: JSON.parse(JSON.stringify(result)) };
   } catch (error: any) {
@@ -399,6 +549,7 @@ export async function createOrder(data: any, userId: string) {
     return {
       success: false,
       error: error.message || "فشل إنشاء الطلب بسبب خطأ غير متوقع.",
+      insufficientStockItems: error.insufficientStockItems,
     };
   }
 }
@@ -424,103 +575,151 @@ export async function getOrderById(orderId: string) {
   }
 }
 
+const roundMoney2 = (value: number) => Math.round((Number(value) || 0) * 100) / 100;
+
+async function deleteRegularSalesOrderJournals(tx: any, orderNo: number) {
+  await tx.journalEntry.deleteMany({
+    where: {
+      reference: {
+        in: [`ORD-${orderNo}`, `COGS-ORD-${orderNo}`],
+      },
+    },
+  });
+}
+
+async function adjustWarehouseStock(
+  tx: any,
+  warehouseId: string | null | undefined,
+  productId: string,
+  quantityDelta: number
+) {
+  if (!warehouseId || quantityDelta === 0) return;
+
+  await tx.warehouseStock.upsert({
+    where: {
+      warehouseId_productId: {
+        warehouseId,
+        productId,
+      },
+    },
+    update: {
+      quantity: { increment: quantityDelta },
+    },
+    create: {
+      warehouseId,
+      productId,
+      quantity: quantityDelta,
+    },
+  });
+}
+
 export async function deleteOrder(orderId: string) {
   try {
-    await prisma.$transaction(
+    const deletedOrder = await prisma.$transaction(
       async (tx) => {
-        // Step 1: Check for fulfilled items
-        const fulfilledItems = await tx.orderItem.findMany({
-          where: { orderId: orderId, fulfilledQty: { gt: 0 } },
-          include: { product: true },
-        });
-
-        if (fulfilledItems.length > 0) {
-          const itemDetails = fulfilledItems
-            .map(
-              (item) =>
-                `${item.product.modelNo} (الكمية المصروفة: ${item.fulfilledQty})`,
-            )
-            .join(", ");
-          throw new Error(
-            `لا يمكن حذف الأوردر لوجود أصناف تم صرفها بالفعل: ${itemDetails}`,
-          );
-        }
-
-        // Step 2: Get order details and items to restore stock
         const order = await tx.order.findUnique({
           where: { id: orderId },
-          select: { orderNo: true, deposit: true, items: true },
+          include: {
+            items: { include: { product: true } },
+          },
         });
 
         if (!order) {
           throw new Error("لم يتم العثور على الطلب.");
         }
 
-        // Step 3: If a deposit exists, delete the corresponding payment entry
-        if (order.deposit && order.deposit > 0) {
-          await tx.payment.deleteMany({
-            where: {
-              description: { contains: `للأوردر رقم #${order.orderNo}` },
-              type: "PAYMENT_COLLECTION",
-            },
-          });
-        }
-
-        // Step 4: Efficiently restore stock for all items in the order
-        if (order.items.length > 0) {
-          const caseStatement = order.items
+        const fulfilledItems = order.items.filter((item) => item.fulfilledQty > 0);
+        if (fulfilledItems.length > 0) {
+          const itemDetails = fulfilledItems
             .map(
               (item) =>
-                `WHEN id = '${item.productId}' THEN "currentStock" + ${item.quantity * PIECES_PER_UNIT}`,
+                `${item.product.modelNo} (الكمية المصروفة: ${item.fulfilledQty})`
             )
-            .join(" ");
-
-          const idList = order.items
-            .map((item) => `'${item.productId}'`)
-            .join(",");
-
-          const query = `UPDATE "Product" SET "currentStock" = CASE ${caseStatement} END WHERE id IN (${idList})`;
-
-          await tx.$executeRawUnsafe(query);
+            .join(", ");
+          throw new Error(
+            `لا يمكن حذف الأوردر لوجود أصناف تم صرفها بالفعل: ${itemDetails}`
+          );
         }
 
-        // Step 4.5: Delete dependent records before deleting order items
-        const orderItemIds = order.items.map((item) => item.id);
-
-        // Delete associated ReturnOrders, which will cascade to ReturnItems,
-        // resolving constraints on both Order and OrderItem.
-        await tx.returnOrder.deleteMany({
-            where: {
-                OR: [
-                    { originalOrderId: orderId },
-                    { newOrderId: orderId },
-                ]
-            }
+        const linkedReturnsCount = await tx.returnOrder.count({
+          where: {
+            OR: [{ originalOrderId: orderId }, { newOrderId: orderId }],
+          },
         });
 
+        if (linkedReturnsCount > 0) {
+          throw new Error(
+            "لا يمكن حذف الأوردر لوجود مرتجع أو استبدال مرتبط به. ألغِ المرتجع أولاً ثم احذف الأوردر."
+          );
+        }
+
+        // Restore general and warehouse stock.
+        const quantitiesByProduct = new Map<string, number>();
+        for (const item of order.items) {
+          quantitiesByProduct.set(
+            item.productId,
+            (quantitiesByProduct.get(item.productId) || 0) +
+              item.quantity * PIECES_PER_UNIT
+          );
+        }
+
+        for (const [productId, quantity] of quantitiesByProduct.entries()) {
+          await tx.product.update({
+            where: { id: productId },
+            data: { currentStock: { increment: quantity } },
+          });
+
+          await adjustWarehouseStock(tx, order.warehouseId, productId, quantity);
+        }
+
+        // Delete deposit/refund and voucher payments created for this order.
+        // The trailing space prevents order #12 from matching order #123.
+        await tx.payment.deleteMany({
+          where: {
+            description: { contains: `للأوردر رقم #${order.orderNo} ` },
+            type: { in: ["PAYMENT_COLLECTION", "OUT"] },
+          },
+        });
+
+        await tx.payment.deleteMany({
+          where: {
+            description: `قسيمة مشتريات للأوردر رقم #${order.orderNo} - خصم ظاهري`,
+            type: "VOUCHER",
+          },
+        });
+
+        // Delete sales and COGS journals so the chart no longer contains
+        // an orphaned entry for a deleted order.
+        await deleteRegularSalesOrderJournals(tx, order.orderNo);
+
+        const orderItemIds = order.items.map((item) => item.id);
         if (orderItemIds.length > 0) {
-          // Delete any fulfillment logs associated with the order items
           await tx.fulfillmentLog.deleteMany({
-            where: {
-              orderItemId: { in: orderItemIds },
-            },
+            where: { orderItemId: { in: orderItemIds } },
           });
         }
 
-        // Step 5: Delete order items and the order itself
         await tx.orderItem.deleteMany({ where: { orderId } });
         await tx.order.delete({ where: { id: orderId } });
+
+        return order;
       },
       {
         maxWait: 15000,
-        timeout: 90000, // Increased timeout for large deletions
-      },
+        timeout: 90000,
+      }
     );
 
     revalidatePath("/orders/list");
     revalidatePath("/admin/notifications");
     revalidatePath("/admin/products");
-    revalidatePath("/admin/cash-management"); // Ensure ledger is updated
+    revalidatePath("/admin/cash-management");
+    revalidatePath("/admin/warehouses");
+    revalidatePath("/admin/chart-of-accounts");
+    revalidatePath("/admin/journal-entries");
+    revalidatePath("/admin/reports/financial");
+    revalidatePath(`/admin/reports/customer/${deletedOrder.customerId}`);
+
     return { success: true };
   } catch (error: any) {
     console.error("Error deleting order:", error);
@@ -529,281 +728,510 @@ export async function deleteOrder(orderId: string) {
 }
 
 export async function updateOrder(orderId: string, data: any) {
-  const { customerId, items, total, deposit, depositSplits, voucherAmount, currency, notes } = data;
+  const {
+    customerId,
+    warehouseId,
+    items,
+    total,
+    deposit,
+    depositSplits,
+    voucherAmount,
+    currency,
+    exchangeRate,
+    notes,
+  } = data;
+
   const newDepositAmount = parseFloat(deposit) || 0;
   const newVoucherAmount = parseFloat(voucherAmount) || 0;
+  const orderCurrency = currency || "EGP";
+
+  if (!customerId) {
+    return { success: false, error: "يرجى اختيار العميل." };
+  }
+
+  if (!warehouseId) {
+    return { success: false, error: "يرجى اختيار مخزن الصرف / التسليم." };
+  }
+
+  if (!items || items.length === 0) {
+    return { success: false, error: "لا توجد أصناف في الأوردر." };
+  }
+
+  if (newDepositAmount !== 0) {
+    if (!depositSplits || depositSplits.length === 0) {
+      return { success: false, error: "عند وجود حركة نقدية، يجب تحديد الخزنة." };
+    }
+
+    const splitsTotal = depositSplits.reduce(
+      (sum: number, split: any) => sum + (parseFloat(split.amount) || 0),
+      0
+    );
+
+    if (Math.abs(splitsTotal - newDepositAmount) > 0.01) {
+      return {
+        success: false,
+        error: "مجموع تقسيمات المبلغ لا يساوي القيمة الإجمالية للحركة النقدية.",
+      };
+    }
+
+    if (depositSplits.some((split: any) => !split.safeId)) {
+      return { success: false, error: "يجب اختيار خزنة لكل تقسيمة." };
+    }
+  }
+
+  const newVariants: any[] = [];
+  for (const cartItem of items) {
+    for (const variant of cartItem.variants || []) {
+      const quantity = Number(variant.quantity) || 0;
+      if (quantity === 0) continue;
+      newVariants.push({ ...variant, quantity });
+    }
+  }
+
+  if (newVariants.length === 0) {
+    return { success: false, error: "لا توجد كميات صالحة في الأوردر." };
+  }
 
   try {
-    const existingOrder = await prisma.order.findUnique({
-      where: { id: orderId },
-      include: { customer: true }
-    });
-
-    if (!existingOrder) {
-      throw new Error("لم يتم العثور على الطلب المراد تحديثه.");
-    }
-    
-    // Validate deposit splits
-    if (newDepositAmount !== 0) {
-        if (!depositSplits || depositSplits.length === 0) {
-             throw new Error('عند وجود حركة نقدية، يجب تحديد الخزنة.');
-        }
-        const splitsTotal = depositSplits.reduce((sum: number, s: any) => sum + (parseFloat(s.amount) || 0), 0);
-        if (Math.abs(splitsTotal - newDepositAmount) > 0.01) {
-            throw new Error('مجموع تقسيمات المبلغ لا يساوي القيمة الإجمالية للحركة النقدية.');
-        }
-    }
-
-    await prisma.$transaction(
+    const updatedOrder = await prisma.$transaction(
       async (tx) => {
-        // 1. Fetch old items (including product details for error messages)
-        const oldItems = await tx.orderItem.findMany({
-          where: { orderId },
-          include: { product: true },
+        const existingOrder = await tx.order.findUnique({
+          where: { id: orderId },
+          include: {
+            customer: true,
+            items: { include: { product: true } },
+          },
         });
 
-        // 2. Prepare a map of new items for easy lookup
-        const newItemsMap = new Map<string, { quantity: number; price: number; discountPercent: number; productId: string; }>();
-        for (const cartItem of items) {
-          for (const variant of cartItem.variants) {
-            const key = variant.productId;
-            if (newItemsMap.has(key)) {
-              const existing = newItemsMap.get(key)!;
-              existing.quantity += variant.quantity;
-            } else {
-              newItemsMap.set(key, {
-                productId: variant.productId,
-                quantity: variant.quantity,
-                price: variant.price,
-                discountPercent: variant.discountPercent || 0,
-              });
-            }
+        if (!existingOrder) {
+          throw new Error("لم يتم العثور على الطلب المراد تحديثه.");
+        }
+
+        const linkedReturnsCount = await tx.returnOrder.count({
+          where: {
+            OR: [{ originalOrderId: orderId }, { newOrderId: orderId }],
+          },
+        });
+
+        if (linkedReturnsCount > 0) {
+          throw new Error(
+            "لا يمكن تعديل الأوردر لوجود مرتجع أو استبدال مرتبط به. ألغِ المرتجع أولاً ثم عدّل الأوردر."
+          );
+        }
+
+        const productIds = Array.from(
+          new Set([
+            ...existingOrder.items.map((item) => item.productId),
+            ...newVariants.map((variant) => variant.productId),
+          ])
+        );
+
+        const [customer, warehouse, products, safes, oldJournal] = await Promise.all([
+          tx.customer.findUnique({ where: { id: customerId } }),
+          tx.warehouse.findUnique({ where: { id: warehouseId } }),
+          tx.product.findMany({ where: { id: { in: productIds } } }),
+          depositSplits?.length
+            ? tx.safe.findMany({
+                where: {
+                  id: { in: depositSplits.map((split: any) => split.safeId) },
+                },
+                select: { id: true, name: true },
+              })
+            : Promise.resolve([]),
+          tx.journalEntry.findFirst({
+            where: { reference: `ORD-${existingOrder.orderNo}` },
+            include: { lines: true },
+          }),
+        ]);
+
+        if (!customer) throw new Error("العميل غير موجود.");
+        if (!warehouse) throw new Error("مخزن الصرف غير موجود.");
+
+        const productMap = new Map(products.map((product) => [product.id, product]));
+        const safeNameMap = new Map(safes.map((safe) => [safe.id, safe.name]));
+
+        for (const split of depositSplits || []) {
+          if ((parseFloat(split.amount) || 0) !== 0 && !safeNameMap.has(split.safeId)) {
+            throw new Error("إحدى الخزنات المختارة غير موجودة.");
           }
         }
 
-        const oldItemsMap = new Map(
-          oldItems.map((item) => [item.productId, item]),
-        );
+        const inferredExchangeRate =
+          oldJournal?.lines.find(
+            (line) => line.currency === orderCurrency && line.exchangeRate > 0
+          )?.exchangeRate || 0;
+        const orderExchangeRate =
+          orderCurrency === "EGP"
+            ? 1
+            : parseFloat(exchangeRate) || inferredExchangeRate;
 
-        // 3. Determine items to delete, add, or update
-        const itemsToDelete = oldItems.filter(
-          (oldItem) => !newItemsMap.has(oldItem.productId),
-        );
+        if (orderCurrency !== "EGP" && orderExchangeRate <= 0) {
+          throw new Error(
+            "يجب إدخال سعر صرف العملة قبل تعديل أوردر بعملة غير الجنيه المصري."
+          );
+        }
+
+        // Aggregate old and new quantities by product for stock movements.
+        const oldQuantities = new Map<string, number>();
+        for (const item of existingOrder.items) {
+          oldQuantities.set(
+            item.productId,
+            (oldQuantities.get(item.productId) || 0) +
+              item.quantity * PIECES_PER_UNIT
+          );
+        }
+
+        const newQuantities = new Map<string, number>();
+        for (const variant of newVariants) {
+          newQuantities.set(
+            variant.productId,
+            (newQuantities.get(variant.productId) || 0) +
+              variant.quantity * PIECES_PER_UNIT
+          );
+        }
+
+        // Validate products and closed-product stock availability.
+        for (const productId of productIds) {
+          const product = productMap.get(productId);
+          if (!product) throw new Error(`الصنف بالمعرف ${productId} غير موجود.`);
+
+          const quantityIncrease =
+            (newQuantities.get(productId) || 0) - (oldQuantities.get(productId) || 0);
+
+          if (
+            quantityIncrease > 0 &&
+            product.status !== "OPEN" &&
+            product.currentStock < quantityIncrease
+          ) {
+            throw new Error(
+              `عذراً، الكمية الإضافية للصنف ${product.modelNo} - لون: ${product.color} غير متاحة.`
+            );
+          }
+        }
+
+        // Preserve order item IDs where possible by matching product,
+        // final price, and discount percentage.
+        const itemKey = (productId: string, finalPrice: number, discountPercent: number) =>
+          `${productId}|${roundMoney2(finalPrice).toFixed(2)}|${discountPercent || 0}`;
+
+        const oldItemsMap = new Map<string, any>();
+        for (const oldItem of existingOrder.items) {
+          const finalPrice =
+            oldItem.price * (1 - (oldItem.discountPercent || 0) / 100);
+          oldItemsMap.set(
+            itemKey(oldItem.productId, finalPrice, oldItem.discountPercent || 0),
+            oldItem
+          );
+        }
+
+        const newItemsMap = new Map<string, any>();
+        for (const variant of newVariants) {
+          const finalPrice = Number(variant.price) || 0;
+          const discountPercent = Number(variant.discountPercent) || 0;
+          const key = itemKey(variant.productId, finalPrice, discountPercent);
+
+          if (newItemsMap.has(key)) {
+            newItemsMap.get(key).quantity += variant.quantity;
+          } else {
+            newItemsMap.set(key, {
+              productId: variant.productId,
+              quantity: variant.quantity,
+              price: finalPrice,
+              discountPercent,
+            });
+          }
+        }
+
+        const itemsToDelete = existingOrder.items.filter((oldItem) => {
+          const finalPrice =
+            oldItem.price * (1 - (oldItem.discountPercent || 0) / 100);
+          return !newItemsMap.has(
+            itemKey(oldItem.productId, finalPrice, oldItem.discountPercent || 0)
+          );
+        });
+
         const itemsToAdd: any[] = [];
         const itemsToUpdate: any[] = [];
 
-        for (const [productId, newItem] of newItemsMap.entries()) {
-          if (oldItemsMap.has(productId)) {
-            const oldItem = oldItemsMap.get(productId)!;
-            const newDiscount = newItem.discountPercent || 0;
-            const newBasePrice = (newDiscount > 0 && newDiscount < 100) ? newItem.price / (1 - newDiscount / 100) : newItem.price;
-
-            if (
-              oldItem.quantity !== newItem.quantity ||
-              Math.abs(oldItem.price - newBasePrice) > 0.01 || 
-              oldItem.discountPercent !== newDiscount
-            ) {
-              itemsToUpdate.push({ oldItem, newItem });
+        for (const [key, newItem] of newItemsMap.entries()) {
+          const oldItem = oldItemsMap.get(key);
+          if (oldItem) {
+            if (newItem.quantity < oldItem.fulfilledQty) {
+              throw new Error(
+                `لا يمكن تخفيض كمية الصنف ${oldItem.product.modelNo} لأقل من الكمية التي تم صرفها (${oldItem.fulfilledQty}).`
+              );
             }
+            itemsToUpdate.push({ oldItem, newItem });
           } else {
             itemsToAdd.push(newItem);
           }
         }
 
-        // 4. Process deletions
         for (const itemToDelete of itemsToDelete) {
           if (itemToDelete.fulfilledQty > 0) {
             throw new Error(
-              `لا يمكن حذف الصنف ${itemToDelete.product.modelNo} لأنه تم صرف كميات منه بالفعل.`,
+              `لا يمكن حذف الصنف ${itemToDelete.product.modelNo} لأنه تم صرف كميات منه بالفعل.`
             );
           }
-          const piecesToReturn = itemToDelete.quantity * PIECES_PER_UNIT;
-          await tx.product.update({
-            where: { id: itemToDelete.productId },
-            data: { currentStock: { increment: piecesToReturn } },
-          });
+        }
+
+        // Calculate accounting totals from the new variants.
+        let grossSalesAmount = 0;
+        let salesDiscountAmount = 0;
+        let salesReturnsGrossAmount = 0;
+        let salesReturnsDiscountAmount = 0;
+        let netTotalAmount = 0;
+        let cogsAmount = 0;
+        let returnedCogsAmount = 0;
+
+        for (const variant of newVariants) {
+          const product = productMap.get(variant.productId)!;
+          const quantity = Number(variant.quantity) || 0;
+          const finalPrice = Number(variant.price) || 0;
+          const discountPercent = Number(variant.discountPercent) || 0;
+          const basePrice =
+            discountPercent > 0 && discountPercent < 100
+              ? finalPrice / (1 - discountPercent / 100)
+              : discountPercent >= 100
+                ? product.price
+                : finalPrice;
+
+          const grossLineAmount = Math.abs(quantity) * basePrice;
+          const netLineAmount = Math.abs(quantity) * finalPrice;
+          const discountLineAmount = Math.max(0, grossLineAmount - netLineAmount);
+          const lineCogs = Math.abs(quantity) * (Number(product.cost) || 0);
+
+          if (quantity > 0) {
+            grossSalesAmount += grossLineAmount;
+            salesDiscountAmount += discountLineAmount;
+            netTotalAmount += netLineAmount;
+            cogsAmount += lineCogs;
+          } else {
+            salesReturnsGrossAmount += grossLineAmount;
+            salesReturnsDiscountAmount += discountLineAmount;
+            netTotalAmount -= netLineAmount;
+            returnedCogsAmount += lineCogs;
+          }
+        }
+
+        grossSalesAmount = roundMoney2(grossSalesAmount);
+        salesDiscountAmount = roundMoney2(salesDiscountAmount);
+        salesReturnsGrossAmount = roundMoney2(salesReturnsGrossAmount);
+        salesReturnsDiscountAmount = roundMoney2(salesReturnsDiscountAmount);
+        netTotalAmount = roundMoney2(netTotalAmount);
+        cogsAmount = roundMoney2(cogsAmount);
+        returnedCogsAmount = roundMoney2(returnedCogsAmount);
+
+        const clientTotal = parseFloat(total);
+        if (!Number.isNaN(clientTotal) && Math.abs(clientTotal - netTotalAmount) > 0.05) {
+          throw new Error(
+            `إجمالي الأوردر غير متطابق: المرسل ${clientTotal.toFixed(2)} والمحسوب ${netTotalAmount.toFixed(2)}.`
+          );
+        }
+
+        // Update general stock by net difference and warehouse stock by
+        // reversing the old warehouse quantity and applying the new one.
+        for (const productId of productIds) {
+          const oldQuantity = oldQuantities.get(productId) || 0;
+          const newQuantity = newQuantities.get(productId) || 0;
+          const netDifference = newQuantity - oldQuantity;
+
+          if (netDifference !== 0) {
+            await tx.product.update({
+              where: { id: productId },
+              data: { currentStock: { decrement: netDifference } },
+            });
+          }
+
+          if (existingOrder.warehouseId === warehouseId) {
+            await adjustWarehouseStock(tx, warehouseId, productId, -netDifference);
+          } else {
+            await adjustWarehouseStock(
+              tx,
+              existingOrder.warehouseId,
+              productId,
+              oldQuantity
+            );
+            await adjustWarehouseStock(tx, warehouseId, productId, -newQuantity);
+          }
+        }
+
+        // Apply item deletions, additions, and updates.
+        for (const itemToDelete of itemsToDelete) {
           await tx.orderItem.delete({ where: { id: itemToDelete.id } });
         }
 
-        // 5. Process additions
         for (const itemToAdd of itemsToAdd) {
-          const requestedPieces = itemToAdd.quantity * PIECES_PER_UNIT;
-          const product = await tx.product.findUnique({
-            where: { id: itemToAdd.productId },
-          });
-          if (!product)
-            throw new Error(`الصنف ${itemToAdd.productId} غير موجود`);
-          if (
-            product.status !== "OPEN" &&
-            product.currentStock < requestedPieces
-          ) {
-            throw new Error(
-              `عذراً، الكمية نفذت للصنف: ${product.modelNo} - لون: ${product.color}`,
-            );
-          }
-          await tx.product.update({
-            where: { id: itemToAdd.productId },
-            data: { currentStock: { decrement: requestedPieces } },
-          });
-          
-          const discount = itemToAdd.discountPercent || 0;
-          const basePrice = (discount > 0 && discount < 100)
-              ? itemToAdd.price / (1 - discount / 100)
-              : itemToAdd.price;
+          const product = productMap.get(itemToAdd.productId)!;
+          const discountPercent = itemToAdd.discountPercent || 0;
+          const basePrice =
+            discountPercent > 0 && discountPercent < 100
+              ? itemToAdd.price / (1 - discountPercent / 100)
+              : discountPercent >= 100
+                ? product.price
+                : itemToAdd.price;
 
           await tx.orderItem.create({
             data: {
-              orderId: orderId,
+              orderId,
               productId: itemToAdd.productId,
               quantity: itemToAdd.quantity,
-              price: basePrice,
-              discountPercent: discount,
+              price: roundMoney2(basePrice),
+              discountPercent,
             },
           });
         }
 
-        // 6. Process updates
         for (const { oldItem, newItem } of itemsToUpdate) {
-          if (newItem.quantity < oldItem.fulfilledQty) {
-            throw new Error(
-              `لا يمكن تخفيض كمية الصنف ${oldItem.product.modelNo} لأقل من الكمية التي تم صرفها (${oldItem.fulfilledQty}).`,
-            );
-          }
-          const quantityDifference = newItem.quantity - oldItem.quantity;
-          const stockDifference = quantityDifference * PIECES_PER_UNIT;
-
-          if (stockDifference > 0) {
-            const product = await tx.product.findUnique({
-              where: { id: newItem.productId },
-            });
-            if (!product)
-              throw new Error(`الصنف ${newItem.productId} غير موجود`);
-            if (
-              product.status !== "OPEN" &&
-              product.currentStock < stockDifference
-            ) {
-              throw new Error(
-                `عذراً، الكمية الإضافية للصنف ${product.modelNo} غير متاحة.`,
-              );
-            }
-          }
-
-          await tx.product.update({
-            where: { id: newItem.productId },
-            data: { currentStock: { decrement: stockDifference } },
-          });
-
-          const discount = newItem.discountPercent || 0;
-          const basePrice = (discount > 0 && discount < 100)
-              ? newItem.price / (1 - discount / 100)
-              : newItem.price;
+          const product = productMap.get(newItem.productId)!;
+          const discountPercent = newItem.discountPercent || 0;
+          const basePrice =
+            discountPercent > 0 && discountPercent < 100
+              ? newItem.price / (1 - discountPercent / 100)
+              : discountPercent >= 100
+                ? product.price
+                : newItem.price;
 
           await tx.orderItem.update({
             where: { id: oldItem.id },
             data: {
               quantity: newItem.quantity,
-              price: basePrice,
-              discountPercent: discount,
+              price: roundMoney2(basePrice),
+              discountPercent,
             },
           });
         }
 
-        // 7. Handle Financial Records (Payments & Vouchers)
-        const newCustomer = await tx.customer.findUnique({ where: { id: customerId } });
-        const customerName = newCustomer?.name || existingOrder.customer.name;
-
-        // 7a. Deposit Splits (Payments)
-        const paymentDescriptionFragment = `للأوردر رقم #${existingOrder.orderNo}`;
+        // Replace all deposit/refund payments, including negative OUT splits.
         await tx.payment.deleteMany({
-            where: {
-                description: { contains: paymentDescriptionFragment },
-                type: 'PAYMENT_COLLECTION'
-            }
+          where: {
+            description: { contains: `للأوردر رقم #${existingOrder.orderNo} ` },
+            type: { in: ["PAYMENT_COLLECTION", "OUT"] },
+          },
         });
 
-        if (newDepositAmount !== 0 && depositSplits && depositSplits.length > 0) {
-            for (const split of depositSplits) {
-                const splitAmount = parseFloat(split.amount) || 0;
-                if (splitAmount === 0) continue;
+        const normalizedSplits = (depositSplits || [])
+          .map((split: any) => ({
+            safeId: split.safeId,
+            safeName: safeNameMap.get(split.safeId) || null,
+            amount: roundMoney2(parseFloat(split.amount) || 0),
+          }))
+          .filter((split: any) => split.amount !== 0);
 
-                const type = splitAmount > 0 ? 'PAYMENT_COLLECTION' : 'OUT';
-                const description = `${splitAmount > 0 ? 'تحصيل دفعة' : 'مرتجع نقدي'} للأوردر رقم #${existingOrder.orderNo} للعميل: ${customerName}`;
-                
-                await tx.payment.create({
-                    data: {
-                        type,
-                        amount: Math.abs(splitAmount),
-                        currency: currency || 'EGP',
-                        safeId: split.safeId,
-                        userId: existingOrder.userId,
-                        customerId,
-                        description
-                    }
-                });
-            }
+        for (const split of normalizedSplits) {
+          await tx.payment.create({
+            data: {
+              type: split.amount > 0 ? "PAYMENT_COLLECTION" : "OUT",
+              amount: Math.abs(split.amount),
+              currency: orderCurrency,
+              safeId: split.safeId,
+              userId: existingOrder.userId,
+              customerId,
+              description:
+                split.amount > 0
+                  ? `تحصيل دفعة للأوردر رقم #${existingOrder.orderNo} للعميل: ${customer.name}`
+                  : `مرتجع نقدي للأوردر رقم #${existingOrder.orderNo} للعميل: ${customer.name}`,
+              createdAt: existingOrder.createdAt,
+            },
+          });
         }
 
-        // 7b. Voucher Handling
+        // Voucher remains informational in this phase.
         const voucherDescription = `قسيمة مشتريات للأوردر رقم #${existingOrder.orderNo} - خصم ظاهري`;
         const existingVoucher = await tx.payment.findFirst({
-            where: {
-                description: voucherDescription,
-                type: 'VOUCHER'
-            }
+          where: { description: voucherDescription, type: "VOUCHER" },
         });
 
         if (newVoucherAmount > 0) {
-            if (existingVoucher) {
-                await tx.payment.update({
-                    where: { id: existingVoucher.id },
-                    data: { amount: newVoucherAmount, customerId } 
-                });
-            } else {
-                await tx.payment.create({
-                    data: {
-                        type: 'VOUCHER',
-                        amount: newVoucherAmount,
-                        currency: currency || 'EGP',
-                        safeId: null,
-                        userId: existingOrder.userId,
-                        customerId,
-                        description: voucherDescription
-                    }
-                });
-            }
+          if (existingVoucher) {
+            await tx.payment.update({
+              where: { id: existingVoucher.id },
+              data: {
+                amount: newVoucherAmount,
+                customerId,
+                currency: orderCurrency,
+                createdAt: existingOrder.createdAt,
+              },
+            });
+          } else {
+            await tx.payment.create({
+              data: {
+                type: "VOUCHER",
+                amount: newVoucherAmount,
+                currency: orderCurrency,
+                safeId: null,
+                userId: existingOrder.userId,
+                customerId,
+                description: voucherDescription,
+                createdAt: existingOrder.createdAt,
+              },
+            });
+          }
         } else if (existingVoucher) {
-            await tx.payment.delete({ where: { id: existingVoucher.id } });
+          await tx.payment.delete({ where: { id: existingVoucher.id } });
         }
-        
-        // 8. Update the order record itself.
-        await tx.order.update({
+
+        const order = await tx.order.update({
           where: { id: orderId },
           data: {
-            customerId: customerId,
-            totalAmount: total,
+            customerId,
+            warehouseId,
+            totalAmount: netTotalAmount,
             deposit: newDepositAmount,
-            currency: currency || "EGP",
-            safeId: null, // This is deprecated, deposit splits are used instead
-            notes: notes,
+            discount: roundMoney2(salesDiscountAmount - salesReturnsDiscountAmount),
+            currency: orderCurrency,
+            safeId:
+              normalizedSplits.length === 1 ? normalizedSplits[0].safeId : null,
+            notes,
           },
         });
+
+        // Remove the old journals and repost the updated order. If the
+        // order predates Phase 1 and has no journals, this also posts it.
+        await deleteRegularSalesOrderJournals(tx, existingOrder.orderNo);
+
+        await postRegularSalesOrderToLedger(tx, {
+          orderId,
+          orderNo: existingOrder.orderNo,
+          customerId,
+          customerName: customer.name,
+          netTotalAmount,
+          grossSalesAmount,
+          salesDiscountAmount,
+          salesReturnsGrossAmount,
+          salesReturnsDiscountAmount,
+          depositSplits: normalizedSplits,
+          cogsAmount,
+          returnedCogsAmount,
+          currency: orderCurrency,
+          exchangeRate: orderExchangeRate,
+          date: existingOrder.createdAt,
+          userId: existingOrder.userId,
+        });
+
+        return order;
       },
       {
         maxWait: 15000,
-        timeout: 60000,
-      },
+        timeout: 90000,
+      }
     );
 
-    revalidatePath(`/orders/list`);
+    revalidatePath("/orders/list");
     revalidatePath(`/orders/${orderId}/edit`);
     revalidatePath("/admin/notifications");
+    revalidatePath("/admin/products");
     revalidatePath("/admin/cash-management");
+    revalidatePath("/admin/warehouses");
+    revalidatePath("/admin/chart-of-accounts");
+    revalidatePath("/admin/journal-entries");
+    revalidatePath("/admin/reports/financial");
     revalidatePath(`/admin/reports/customer/${customerId}`);
-    
-    return { success: true };
+
+    return { success: true, data: JSON.parse(JSON.stringify(updatedOrder)) };
   } catch (error: any) {
     console.error("Error updating order:", error);
-    return { success: false, error: error.message };
+    return { success: false, error: error.message || "فشل تحديث الطلب" };
   }
 }
 
@@ -847,48 +1275,156 @@ export async function getUserOrders(userId: string) {
 // ==========================================
 
 export async function createPayment(data: any, userId: string) {
-  // ✅ تعديل: استقبال paymentDate
-  const { type, amount, currency, safeId, targetSafeId, description, customerId, vendorId, isExpense, paymentDate } = data;
+  const {
+    type,
+    amount,
+    currency,
+    exchangeRate,
+    safeId,
+    targetSafeId,
+    description,
+    customerId,
+    vendorId,
+    isExpense,
+    expenseChartAccountId,
+    expenseAccountName,
+    costCenterId,
+    paymentDate,
+  } = data;
 
-  if (!amount || amount <= 0) {
-    return { success: false, error: 'المبلغ يجب أن يكون أكبر من صفر' };
+  const paymentAmount = roundMoney2(parseFloat(amount) || 0);
+  const paymentCurrency = currency || "EGP";
+  const paymentExchangeRate =
+    paymentCurrency === "EGP" ? 1 : parseFloat(exchangeRate) || 0;
+  const paymentType = type || "OUT";
+
+  if (!userId) return { success: false, error: "المستخدم غير مسجل الدخول" };
+  if (paymentAmount <= 0) {
+    return { success: false, error: "المبلغ يجب أن يكون أكبر من صفر" };
   }
-
-  if (!safeId) {
-    return { success: false, error: 'يجب اختيار الخزنة' };
+  if (!safeId) return { success: false, error: "يجب اختيار الخزنة" };
+  if (paymentCurrency !== "EGP" && paymentExchangeRate <= 0) {
+    return {
+      success: false,
+      error: "يجب إدخال سعر صرف العملة قبل حفظ حركة بعملة غير الجنيه المصري.",
+    };
   }
-
-  if (type === 'IN' && !customerId) {
-    return { success: false, error: 'يجب اختيار العميل' };
+  if (!["IN", "OUT", "TRANSFER"].includes(paymentType)) {
+    return { success: false, error: "نوع الحركة النقدية غير صحيح" };
   }
-
-  if (type === 'OUT' && !customerId && !vendorId && !isExpense) {
-    return { success: false, error: 'يجب تحديد الجهة (مورد أو مصروفات)' };
+  if (paymentType === "TRANSFER" && (!targetSafeId || targetSafeId === safeId)) {
+    return { success: false, error: "يجب اختيار خزنة مستهدفة مختلفة للتحويل" };
+  }
+  if (paymentType === "IN" && !customerId && !vendorId) {
+    return { success: false, error: "يجب تحديد العميل أو المورد المستلم منه" };
+  }
+  if (paymentType === "OUT" && !customerId && !vendorId && !isExpense) {
+    return { success: false, error: "يجب تحديد الجهة (عميل أو مورد أو مصروفات)" };
   }
 
   try {
-    const payment = await prisma.payment.create({
-      data: {
-        type,
-        amount: parseFloat(amount),
-        currency: currency || 'EGP',
+    const payment = await prisma.$transaction(async (tx) => {
+      const [safe, targetSafe, customer, vendor] = await Promise.all([
+        tx.safe.findUnique({ where: { id: safeId }, select: { id: true, name: true } }),
+        targetSafeId
+          ? tx.safe.findUnique({
+              where: { id: targetSafeId },
+              select: { id: true, name: true },
+            })
+          : Promise.resolve(null),
+        customerId ? tx.customer.findUnique({ where: { id: customerId } }) : Promise.resolve(null),
+        vendorId ? tx.vendor.findUnique({ where: { id: vendorId } }) : Promise.resolve(null),
+      ]);
+
+      if (!safe) throw new Error("الخزنة غير موجودة");
+      if (targetSafeId && !targetSafe) throw new Error("الخزنة المستهدفة غير موجودة");
+      if (customerId && !customer) throw new Error("العميل غير موجود");
+      if (vendorId && !vendor) throw new Error("المورد غير موجود");
+
+      const paymentDateValue = paymentDate
+        ? new Date(String(paymentDate).includes("T") ? paymentDate : `${paymentDate}T12:00:00`)
+        : new Date();
+
+      const createdPayment = await tx.payment.create({
+        data: {
+          type: paymentType,
+          amount: paymentAmount,
+          currency: paymentCurrency,
+          safeId,
+          targetSafeId: paymentType === "TRANSFER" ? targetSafeId : null,
+          description: description || null,
+          customerId: customerId || null,
+          vendorId: vendorId || null,
+          userId,
+          createdAt: paymentDateValue,
+        },
+      });
+
+      if (vendor && paymentType !== "TRANSFER") {
+        await tx.vendorTransaction.create({
+          data: {
+            vendorId: vendor.id,
+            type: paymentType === "OUT" ? "PAYMENT" : "REFUND_IN",
+            amount: paymentAmount,
+            reference:
+              paymentType === "OUT"
+                ? `سند دفع #${createdPayment.receiptNo}`
+                : `سند استرداد #${createdPayment.receiptNo}`,
+            description: description || null,
+            userId,
+            createdAt: paymentDateValue,
+          },
+        });
+      }
+
+      const partyType =
+        paymentType === "TRANSFER"
+          ? "EXPENSE"
+          : customer
+            ? "CUSTOMER"
+            : vendor
+              ? "VENDOR"
+              : "EXPENSE";
+
+      await postPaymentToLedger(tx, {
+        receiptNo: createdPayment.receiptNo,
+        paymentId: createdPayment.id,
+        type: paymentType,
+        partyType,
+        partyId: customer?.id || vendor?.id || null,
+        partyName: customer?.name || vendor?.name || null,
+        amount: paymentAmount,
+        currency: paymentCurrency,
+        exchangeRate: paymentExchangeRate,
         safeId,
-        targetSafeId: targetSafeId || null,
+        safeName: safe.name,
+        targetSafeId: paymentType === "TRANSFER" ? targetSafeId : null,
+        targetSafeName: targetSafe?.name || null,
+        expenseChartAccountId: expenseChartAccountId || null,
+        expenseAccountName: expenseAccountName || null,
+        costCenterId: costCenterId || null,
         description: description || null,
-        customerId: customerId || null,
-        vendorId: vendorId || null,
+        date: paymentDateValue,
         userId,
-        // ✅ تعديل: استخدام التاريخ المخصص أو الحالي
-        createdAt: paymentDate ? new Date(paymentDate + 'T12:00:00') : new Date(),
-      },
+      });
+
+      return createdPayment;
     });
 
-    return { success: true, payment };
+    revalidatePath("/admin/cash-management");
+    revalidatePath("/admin/chart-of-accounts");
+    revalidatePath("/admin/journal-entries");
+    revalidatePath("/admin/reports/financial");
+    if (customerId) revalidatePath(`/admin/reports/customer/${customerId}`);
+    if (vendorId) revalidatePath(`/admin/vendors/${vendorId}`);
+
+    return { success: true, payment: JSON.parse(JSON.stringify(payment)) };
   } catch (error: any) {
-    console.error('Error creating payment:', error);
-    return { success: false, error: error.message };
+    console.error("Error creating payment:", error);
+    return { success: false, error: error.message || "فشل إنشاء الحركة النقدية" };
   }
 }
+
 
 export async function registerEmployee(data: any) {
   try {
@@ -976,18 +1512,44 @@ export async function getReturnById(returnId: string) {
   }
 }
 
+async function deleteReturnJournals(tx: any, returnNo: number) {
+  await tx.journalEntry.deleteMany({
+    where: {
+      reference: {
+        in: [
+          `RET-${returnNo}`,
+          `COGS-RET-${returnNo}`,
+          `EXCH-${returnNo}`,
+          `COGS-EXCH-${returnNo}`,
+          `EXCH-PAY-${returnNo}`,
+        ],
+      },
+    },
+  });
+}
+
+function revalidateReturnPaths(customerId?: string | null) {
+  revalidatePath("/orders/list");
+  revalidatePath("/admin/returns");
+  revalidatePath("/admin/products");
+  revalidatePath("/admin/warehouses");
+  revalidatePath("/admin/cash-management");
+  revalidatePath("/admin/chart-of-accounts");
+  revalidatePath("/admin/journal-entries");
+  revalidatePath("/admin/reports/financial");
+  if (customerId) revalidatePath(`/admin/reports/customer/${customerId}`);
+}
+
 export async function createReturnOrder(data: any, userId: string) {
   const {
     originalOrderId,
     type,
     reason,
     items,
-    exchangeItems, // ✅ نجيبه من البيانات
-    totalRefund,
-    depositRefunded,
-    exchangeAmount,
+    exchangeItems,
     refundMethod,
     safeId,
+    warehouseId,
     notes,
   } = data;
 
@@ -995,122 +1557,250 @@ export async function createReturnOrder(data: any, userId: string) {
     return { success: false, error: "المستخدم غير مسجل الدخول" };
   }
 
+  if (!originalOrderId) {
+    return { success: false, error: "الأوردر الأصلي غير محدد" };
+  }
+
+  if (!items || items.length === 0) {
+    return { success: false, error: "يجب اختيار صنف واحد على الأقل للمرتجع" };
+  }
+
+  if (type === "EXCHANGE" && (!exchangeItems || exchangeItems.length === 0)) {
+    return { success: false, error: "يجب اختيار صنف بديل واحد على الأقل للاستبدال" };
+  }
+
+  if (type !== "EXCHANGE" && refundMethod === "CASH" && !safeId) {
+    return { success: false, error: "يرجى اختيار الخزنة للاسترداد النقدي" };
+  }
+
   try {
     const result = await prisma.$transaction(
       async (tx) => {
-        // 1. التحقق من الأوردر الأصلي
         const originalOrder = await tx.order.findUnique({
           where: { id: originalOrderId },
-          include: { items: true, customer: true },
+          include: {
+            customer: true,
+            items: { include: { product: true } },
+          },
         });
 
         if (!originalOrder) {
           throw new Error("الأوردر الأصلي غير موجود");
         }
 
-        // 2. التحقق من الأصناف المرتجعة
-        for (const item of items) {
-          const orderItem = await tx.orderItem.findUnique({
-            where: { id: item.orderItemId },
-          });
-          if (!orderItem) {
-            throw new Error(`الصنف غير موجود في الأوردر`);
-          }
-          if (item.quantity > orderItem.quantity) {
-            throw new Error("الكمية المرتجعة أكبر من الكمية الأصلية");
-          }
+        const targetWarehouseId = warehouseId || originalOrder.warehouseId || null;
+        if (!targetWarehouseId) {
+          throw new Error("يرجى تحديد المخزن المستلم للبضاعة المرتجعة");
         }
 
-        // 3. لو استبدال - إنشاء الأوردر الجديد أولاً
-        let newOrderId = null;
+        const [warehouse, safe, oldOrderJournal] = await Promise.all([
+          tx.warehouse.findUnique({ where: { id: targetWarehouseId } }),
+          safeId
+            ? tx.safe.findUnique({
+                where: { id: safeId },
+                select: { id: true, name: true },
+              })
+            : Promise.resolve(null),
+          tx.journalEntry.findFirst({
+            where: { reference: `ORD-${originalOrder.orderNo}` },
+            include: { lines: true },
+          }),
+        ]);
 
-        if (type === "EXCHANGE" && exchangeItems && exchangeItems.length > 0) {
-          // ✅ نستخدم exchangeItems مباشرة
-          const allExchangeProducts = new Map<
-            string,
-            {
-              quantity: number;
-              price: number;
-              productId: string;
+        if (!warehouse) throw new Error("المخزن المستلم غير موجود");
+        if (safeId && !safe) throw new Error("الخزنة المختارة غير موجودة");
+
+        const currency = originalOrder.currency || "EGP";
+        const exchangeRate =
+          currency === "EGP"
+            ? 1
+            : oldOrderJournal?.lines.find(
+                (line) => line.currency === currency && line.exchangeRate > 0
+              )?.exchangeRate || 0;
+
+        if (currency !== "EGP" && exchangeRate <= 0) {
+          throw new Error(
+            "لا يمكن ترحيل مرتجع بعملة أجنبية من غير سعر صرف معروف للأوردر الأصلي."
+          );
+        }
+
+        const originalItemsMap = new Map(
+          originalOrder.items.map((item) => [item.id, item])
+        );
+
+        // Aggregate requested quantities and validate cumulative returns.
+        const requestedByOrderItem = new Map<string, number>();
+        for (const item of items) {
+          const quantity = Number(item.quantity) || 0;
+          if (quantity <= 0) throw new Error("كمية المرتجع يجب أن تكون أكبر من صفر");
+          if (!originalItemsMap.has(item.orderItemId)) {
+            throw new Error("أحد الأصناف غير موجود في الأوردر الأصلي");
+          }
+          requestedByOrderItem.set(
+            item.orderItemId,
+            (requestedByOrderItem.get(item.orderItemId) || 0) + quantity
+          );
+        }
+
+        const previousReturns = await tx.returnItem.findMany({
+          where: {
+            orderItemId: { in: Array.from(requestedByOrderItem.keys()) },
+            returnOrder: { status: { not: "CANCELLED" } },
+          },
+          select: { orderItemId: true, quantity: true },
+        });
+
+        const previouslyReturned = new Map<string, number>();
+        for (const previous of previousReturns) {
+          previouslyReturned.set(
+            previous.orderItemId,
+            (previouslyReturned.get(previous.orderItemId) || 0) + previous.quantity
+          );
+        }
+
+        let totalRefund = 0;
+        let returnedCogs = 0;
+        const normalizedReturnItems: any[] = [];
+
+        for (const [orderItemId, quantity] of requestedByOrderItem.entries()) {
+          const orderItem = originalItemsMap.get(orderItemId)!;
+          const alreadyReturned = previouslyReturned.get(orderItemId) || 0;
+
+          if (alreadyReturned + quantity > orderItem.quantity) {
+            throw new Error(
+              `الكمية المرتجعة للصنف ${orderItem.product.modelNo} تتجاوز المتبقي من الكمية الأصلية`
+            );
+          }
+
+          const netUnitPrice = roundMoney2(
+            orderItem.price * (1 - (orderItem.discountPercent || 0) / 100)
+          );
+          const refundAmount = roundMoney2(quantity * netUnitPrice);
+
+          totalRefund += refundAmount;
+          returnedCogs += quantity * (Number(orderItem.product.cost) || 0);
+          normalizedReturnItems.push({
+            orderItemId,
+            productId: orderItem.productId,
+            quantity,
+            unitPrice: netUnitPrice,
+            refundAmount,
+          });
+        }
+
+        totalRefund = roundMoney2(totalRefund);
+        returnedCogs = roundMoney2(returnedCogs);
+
+        // Normalize and validate exchange items.
+        const normalizedExchangeItems: any[] = [];
+        let totalExchange = 0;
+        let exchangeCogs = 0;
+
+        if (type === "EXCHANGE") {
+          const exchangeByProduct = new Map<string, any>();
+          for (const item of exchangeItems) {
+            const quantity = Number(item.quantity) || 0;
+            const price = Number(item.price) || 0;
+            if (!item.productId || quantity <= 0 || price < 0) {
+              throw new Error("بيانات أحد الأصناف البديلة غير صحيحة");
             }
-          >();
-
-          exchangeItems.forEach((item: any) => {
-            const key = item.productId;
-            if (allExchangeProducts.has(key)) {
-              const existing = allExchangeProducts.get(key)!;
-              existing.quantity += item.quantity;
+            const key = `${item.productId}|${roundMoney2(price).toFixed(2)}`;
+            if (exchangeByProduct.has(key)) {
+              exchangeByProduct.get(key).quantity += quantity;
             } else {
-              allExchangeProducts.set(key, {
+              exchangeByProduct.set(key, {
                 productId: item.productId,
-                quantity: item.quantity,
-                price: item.price,
+                quantity,
+                price: roundMoney2(price),
               });
             }
-          });
+          }
 
-          // حساب الإجمالي
-          let newOrderTotal = 0;
-          allExchangeProducts.forEach((item) => {
-            newOrderTotal += item.quantity * item.price;
+          const exchangeProducts = await tx.product.findMany({
+            where: {
+              id: {
+                in: Array.from(exchangeByProduct.values()).map(
+                  (item) => item.productId
+                ),
+              },
+            },
           });
+          const exchangeProductMap = new Map(
+            exchangeProducts.map((product) => [product.id, product])
+          );
 
-          // إنشاء الأوردر الجديد
+          for (const item of exchangeByProduct.values()) {
+            const product = exchangeProductMap.get(item.productId);
+            if (!product) throw new Error("أحد الأصناف البديلة غير موجود");
+            if (product.status !== "OPEN" && product.currentStock < item.quantity) {
+              throw new Error(
+                `الكمية غير متاحة للصنف البديل ${product.modelNo} - لون: ${product.color}`
+              );
+            }
+            totalExchange += item.quantity * item.price;
+            exchangeCogs += item.quantity * (Number(product.cost) || 0);
+            normalizedExchangeItems.push(item);
+          }
+
+          totalExchange = roundMoney2(totalExchange);
+          exchangeCogs = roundMoney2(exchangeCogs);
+        }
+
+        const exchangeDifference =
+          type === "EXCHANGE" ? roundMoney2(totalExchange - totalRefund) : 0;
+        const returnDate = new Date();
+
+        // Create the exchange order as an operational document. Its sale is
+        // posted through EXCH journals below; Phase 2 blocks editing or
+        // deleting it while the return is linked.
+        let newOrderId: string | null = null;
+        if (type === "EXCHANGE") {
           const newOrder = await tx.order.create({
             data: {
               userId,
               customerId: originalOrder.customerId,
-              totalAmount: newOrderTotal,
+              warehouseId: targetWarehouseId,
+              totalAmount: totalExchange,
               deposit: 0,
-              currency: originalOrder.currency || "EGP",
+              discount: 0,
+              currency,
               safeId: null,
               notes: `أوردر استبدال من المرتجع - أوردر أصلي #${originalOrder.orderNo}`,
+              createdAt: returnDate,
             },
           });
 
-          // إنشاء عناصر الأوردر الجديد
-          const exchangeItemsData = Array.from(
-            allExchangeProducts.values(),
-          ).map((item) => ({
-            orderId: newOrder.id,
-            productId: item.productId,
-            quantity: item.quantity,
-            price: item.price,
-            discountPercent: 0,
-          }));
-
-          await tx.orderItem.createMany({ data: exchangeItemsData });
-
-          // خصم المخزون للأصناف الجديدة
-          for (const item of exchangeItemsData) {
-            await tx.product.update({
-              where: { id: item.productId },
-              data: { currentStock: { decrement: item.quantity } },
-            });
-          }
+          await tx.orderItem.createMany({
+            data: normalizedExchangeItems.map((item) => ({
+              orderId: newOrder.id,
+              productId: item.productId,
+              quantity: item.quantity,
+              price: item.price,
+              discountPercent: 0,
+            })),
+          });
 
           newOrderId = newOrder.id;
         }
 
-        // 4. إنشاء المرتجع
         const returnOrder = await tx.returnOrder.create({
           data: {
             originalOrderId,
             type,
             reason,
-            totalRefund: type === "EXCHANGE" ? 0 : totalRefund || 0,
-            depositRefunded: depositRefunded || 0,
-            exchangeAmount: type === "EXCHANGE" ? exchangeAmount || 0 : 0,
-            refundMethod:
-              type === "EXCHANGE" ? "CREDIT" : refundMethod || "CASH",
-            safeId:
-              type !== "EXCHANGE" && refundMethod === "CASH" ? safeId : null,
-            newOrderId: newOrderId,
+            date: returnDate,
+            totalRefund: type === "EXCHANGE" ? 0 : totalRefund,
+            depositRefunded: 0,
+            exchangeAmount: type === "EXCHANGE" ? exchangeDifference : 0,
+            refundMethod: type === "EXCHANGE" ? "CREDIT" : refundMethod || "CASH",
+            safeId: safeId || null,
+            warehouseId: targetWarehouseId,
+            newOrderId,
             status: "COMPLETED",
             userId,
             notes,
             items: {
-              create: items.map((item: any) => ({
+              create: normalizedReturnItems.map((item) => ({
                 orderItemId: item.orderItemId,
                 productId: item.productId,
                 quantity: item.quantity,
@@ -1124,61 +1814,116 @@ export async function createReturnOrder(data: any, userId: string) {
           },
         });
 
-        // 5. إرجاع المخزون للأصناف المرتجعة
-        for (const item of items) {
+        // Restore returned stock to general and warehouse stock.
+        for (const item of normalizedReturnItems) {
           await tx.product.update({
             where: { id: item.productId },
             data: { currentStock: { increment: item.quantity } },
           });
+          await adjustWarehouseStock(
+            tx,
+            targetWarehouseId,
+            item.productId,
+            item.quantity
+          );
         }
 
-        // 6. معالجة الاسترداد النقدي (للمرتجع العادي فقط)
-        if (type !== 'EXCHANGE' && refundMethod === 'CASH' && totalRefund > 0 && safeId) {
-            await tx.payment.create({
-                data: {
-                type: 'OUT',
-                amount: totalRefund,
-                currency: originalOrder.currency || 'EGP',
-                safeId,
-                userId,
-                customerId: originalOrder.customerId,
-                description: `استرداد مرتجع #${returnOrder.returnNo} للأوردر #${originalOrder.orderNo}`,
-                },
+        // Deduct exchange stock from general and warehouse stock.
+        for (const item of normalizedExchangeItems) {
+          await tx.product.update({
+            where: { id: item.productId },
+            data: { currentStock: { decrement: item.quantity } },
+          });
+          await adjustWarehouseStock(
+            tx,
+            targetWarehouseId,
+            item.productId,
+            -item.quantity
+          );
+        }
+
+        // Cash payment documents.
+        if (type !== "EXCHANGE" && refundMethod === "CASH" && totalRefund > 0) {
+          await tx.payment.create({
+            data: {
+              type: "OUT",
+              amount: totalRefund,
+              currency,
+              safeId,
+              userId,
+              customerId: originalOrder.customerId,
+              description: `استرداد مرتجع #${returnOrder.returnNo} للأوردر #${originalOrder.orderNo}`,
+              createdAt: returnDate,
+            },
+          });
+        }
+
+        if (type === "EXCHANGE" && exchangeDifference !== 0 && safeId) {
+          await tx.payment.create({
+            data: {
+              type: exchangeDifference > 0 ? "IN" : "OUT",
+              amount: Math.abs(exchangeDifference),
+              currency,
+              safeId,
+              userId,
+              customerId: originalOrder.customerId,
+              description:
+                exchangeDifference > 0
+                  ? `فرق استبدال مرتجع #${returnOrder.returnNo} - أوردر #${originalOrder.orderNo}`
+                  : `استرداد فرق استبدال مرتجع #${returnOrder.returnNo} - أوردر #${originalOrder.orderNo}`,
+              createdAt: returnDate,
+            },
+          });
+        }
+
+        // Post return, returned COGS, exchange sale/COGS, and cash difference.
+        await postSalesReturnToLedger(tx, {
+          returnNo: returnOrder.returnNo,
+          returnId: returnOrder.id,
+          customerId: originalOrder.customerId,
+          customerName: originalOrder.customer.name,
+          refundAmount: totalRefund,
+          isCash: type !== "EXCHANGE" && refundMethod === "CASH",
+          safeId: type !== "EXCHANGE" && refundMethod === "CASH" ? safeId : null,
+          safeName: safe?.name,
+          cogsAmount: returnedCogs,
+          currency,
+          exchangeRate,
+          date: returnDate,
+          userId,
+        });
+
+        if (type === "EXCHANGE") {
+          await postExchangeSaleToLedger(tx, {
+            returnNo: returnOrder.returnNo,
+            returnId: returnOrder.id,
+            customerId: originalOrder.customerId,
+            customerName: originalOrder.customer.name,
+            exchangeAmount: totalExchange,
+            cogsAmount: exchangeCogs,
+            currency,
+            exchangeRate,
+            date: returnDate,
+            userId,
+          });
+
+          if (exchangeDifference !== 0 && safeId) {
+            await postExchangeDifferenceToLedger(tx, {
+              returnNo: returnOrder.returnNo,
+              returnId: returnOrder.id,
+              customerId: originalOrder.customerId,
+              customerName: originalOrder.customer.name,
+              safeId,
+              safeName: safe?.name,
+              differenceAmount: exchangeDifference,
+              currency,
+              exchangeRate,
+              date: returnDate,
+              userId,
             });
+          }
         }
 
-        // 7. ✅ معالجة فرق الاستبدال (جديد)
-        if (type === 'EXCHANGE' && exchangeAmount !== 0 && safeId) {
-            if (exchangeAmount > 0) {
-                // العميل يدفع الفرق → سند قبض
-                await tx.payment.create({
-                data: {
-                    type: 'IN',
-                    amount: exchangeAmount,
-                    currency: originalOrder.currency || 'EGP',
-                    safeId,
-                    userId,
-                    customerId: originalOrder.customerId,
-                    description: `فرق استبدال مرتجع #${returnOrder.returnNo} - أوردر #${originalOrder.orderNo}`,
-                },
-                });
-            } else {
-                // العميل يسترد الفرق → سند صرف
-                await tx.payment.create({
-                data: {
-                    type: 'OUT',
-                    amount: Math.abs(exchangeAmount),
-                    currency: originalOrder.currency || 'EGP',
-                    safeId,
-                    userId,
-                    customerId: originalOrder.customerId,
-                    description: `استرداد فرق استبدال مرتجع #${returnOrder.returnNo} - أوردر #${originalOrder.orderNo}`,
-                },
-                });
-            }
-        }
-
-        // 7. لو مرتجع كامل، تحديث ملاحظات الأوردر الأصلي
         if (type === "FULL") {
           await tx.order.update({
             where: { id: originalOrderId },
@@ -1192,14 +1937,15 @@ export async function createReturnOrder(data: any, userId: string) {
       },
       {
         maxWait: 15000,
-        timeout: 60000,
-      },
+        timeout: 90000,
+      }
     );
 
-    revalidatePath("/orders/list");
-    revalidatePath("/admin/returns");
-    revalidatePath("/admin/products");
-    revalidatePath("/admin/cash-management");
+    const originalOrder = await prisma.order.findUnique({
+      where: { id: originalOrderId },
+      select: { customerId: true },
+    });
+    revalidateReturnPaths(originalOrder?.customerId);
 
     return {
       success: true,
@@ -1216,62 +1962,98 @@ export async function createReturnOrder(data: any, userId: string) {
 
 export async function cancelReturnOrder(returnId: string) {
   try {
-    const returnOrder = await prisma.returnOrder.findUnique({
-      where: { id: returnId },
-      include: { items: true },
-    });
-
-    if (!returnOrder) {
-      return { success: false, error: "المرتجع غير موجود" };
-    }
-
-    if (returnOrder.status === "CANCELLED") {
-      return { success: false, error: "المرتجع ملغي بالفعل" };
-    }
-
-    await prisma.$transaction(async (tx) => {
-      // عكس إرجاع المخزون
-      for (const item of returnOrder.items) {
-        await tx.product.update({
-          where: { id: item.productId },
-          data: {
-            currentStock: { decrement: item.quantity },
+    const cancelled = await prisma.$transaction(
+      async (tx) => {
+        const returnOrder = await tx.returnOrder.findUnique({
+          where: { id: returnId },
+          include: {
+            items: true,
+            originalOrder: true,
+            newOrder: { include: { items: true } },
           },
         });
 
-        // لو استبدال، عكس خصم المخزون
-        if (item.exchangedProductId && item.exchangedQty > 0) {
-          await tx.product.update({
-            where: { id: item.exchangedProductId },
-            data: {
-              currentStock: { increment: item.exchangedQty },
-            },
-          });
+        if (!returnOrder) {
+          throw new Error("المرتجع غير موجود");
         }
-      }
 
-      // إلغاء سند الاسترداد
-      if (returnOrder.refundMethod === "CASH" && returnOrder.totalRefund > 0) {
+        if (returnOrder.status === "CANCELLED") {
+          throw new Error("المرتجع ملغي بالفعل");
+        }
+
+        const warehouseId =
+          returnOrder.warehouseId || returnOrder.originalOrder.warehouseId || null;
+
+        // Reverse returned stock.
+        for (const item of returnOrder.items) {
+          await tx.product.update({
+            where: { id: item.productId },
+            data: { currentStock: { decrement: item.quantity } },
+          });
+          await adjustWarehouseStock(tx, warehouseId, item.productId, -item.quantity);
+
+          // Unified returns may store exchange data on return items.
+          if (item.exchangedProductId && item.exchangedQty > 0) {
+            await tx.product.update({
+              where: { id: item.exchangedProductId },
+              data: { currentStock: { increment: item.exchangedQty } },
+            });
+            await adjustWarehouseStock(
+              tx,
+              warehouseId,
+              item.exchangedProductId,
+              item.exchangedQty
+            );
+          }
+        }
+
+        // Reverse exchange-order stock, then remove the exchange order.
+        if (returnOrder.newOrder) {
+          for (const item of returnOrder.newOrder.items) {
+            await tx.product.update({
+              where: { id: item.productId },
+              data: { currentStock: { increment: item.quantity } },
+            });
+            await adjustWarehouseStock(
+              tx,
+              returnOrder.newOrder.warehouseId || warehouseId,
+              item.productId,
+              item.quantity
+            );
+          }
+        }
+
+        // Delete cash refund / exchange-difference payment documents.
         await tx.payment.deleteMany({
           where: {
-            description: { contains: `استرداد مرتجع #${returnOrder.returnNo}` },
-            type: "OUT",
+            description: { contains: `مرتجع #${returnOrder.returnNo}` },
+            type: { in: ["IN", "OUT"] },
           },
         });
+
+        // Delete return and exchange journals.
+        await deleteReturnJournals(tx, returnOrder.returnNo);
+
+        const exchangeOrderId = returnOrder.newOrderId;
+        await tx.returnOrder.update({
+          where: { id: returnId },
+          data: { status: "CANCELLED", newOrderId: null },
+        });
+
+        if (exchangeOrderId) {
+          await tx.orderItem.deleteMany({ where: { orderId: exchangeOrderId } });
+          await tx.order.delete({ where: { id: exchangeOrderId } });
+        }
+
+        return returnOrder;
+      },
+      {
+        maxWait: 15000,
+        timeout: 90000,
       }
+    );
 
-      // تحديث حالة المرتجع
-      await tx.returnOrder.update({
-        where: { id: returnId },
-        data: { status: "CANCELLED" },
-      });
-    });
-
-    revalidatePath("/orders/list");
-    revalidatePath("/admin/returns");
-    revalidatePath("/admin/products");
-    revalidatePath("/admin/cash-management");
-
+    revalidateReturnPaths(cancelled.originalOrder.customerId);
     return { success: true };
   } catch (error: any) {
     console.error("Error cancelling return:", error);
@@ -1282,149 +2064,288 @@ export async function cancelReturnOrder(returnId: string) {
   }
 }
 
-export async function updateReturnOrder(returnId: string, data: { reason?: string; notes?: string; items?: any[] }) {
-    try {
-        const { reason, notes, items: newItems } = data;
+export async function updateReturnOrder(
+  returnId: string,
+  data: { reason?: string; notes?: string; items?: any[] }
+) {
+  try {
+    const { reason, notes, items: newItems } = data;
 
-        if (!returnId) {
-            return { success: false, error: "لم يتم تحديد المرتجع" };
-        }
+    if (!returnId) {
+      return { success: false, error: "لم يتم تحديد المرتجع" };
+    }
 
-        return await prisma.$transaction(async (tx) => {
-            // Step 1: Get the current state of the return order from DB
-            const returnOrder = await tx.returnOrder.findUnique({
-                where: { id: returnId },
-                include: { 
-                    items: { include: { product: true } }, 
-                    originalOrder: true 
-                },
-            });
-
-            if (!returnOrder) throw new Error("لم يتم العثور على المرتجع.");
-            if (returnOrder.status === 'CANCELLED') throw new Error("لا يمكن تعديل مرتجع ملغي.");
-            if (returnOrder.type === 'EXCHANGE') throw new Error("تعديل مرتجعات الاستبدال غير مدعوم حالياً.");
-
-            const oldItemsMap = new Map(returnOrder.items.map(item => [item.id, item]));
-            const newItemsFromClient = newItems || [];
-            let finalTotalRefund = 0;
-
-            // Step 2: Handle Deletions
-            const newItemIds = new Set(newItemsFromClient.map(i => i.id).filter(id => id && !id.startsWith('new-')));
-            const itemsToDelete = returnOrder.items.filter(oldItem => !newItemIds.has(oldItem.id));
-
-            for (const item of itemsToDelete) {
-                await tx.product.update({
-                    where: { id: item.productId },
-                    data: { currentStock: { decrement: item.quantity } },
-                });
-                await tx.returnItem.delete({ where: { id: item.id } });
-            }
-
-            // Step 3: Handle Additions and Updates
-            for (const newItem of newItemsFromClient) {
-                const originalOrderItem = await tx.orderItem.findUnique({ 
-                    where: { id: newItem.orderItemId },
-                    include: { product: true }
-                });
-
-                if (!originalOrderItem) throw new Error(`الصنف الأصلي بالمعرف ${newItem.orderItemId} غير موجود في الفاتورة الأصلية.`);
-                if (newItem.quantity > originalOrderItem.quantity) {
-                    throw new Error(`كمية الصنف ${originalOrderItem.product.modelNo} تتجاوز الكمية المشتراة (${originalOrderItem.quantity}).`);
-                }
-                
-                const refundAmountForItem = newItem.quantity * originalOrderItem.price;
-
-                if (newItem.id && !newItem.id.startsWith('new-')) { // UPDATE existing item
-                    const oldItem = oldItemsMap.get(newItem.id);
-                    if (!oldItem) throw new Error(`الصنف المراد تحديثه ${newItem.id} غير موجود.`);
-
-                    const quantityDifference = newItem.quantity - oldItem.quantity;
-                    
-                    if (quantityDifference !== 0) {
-                        await tx.product.update({
-                            where: { id: oldItem.productId },
-                            data: { currentStock: { increment: quantityDifference } },
-                        });
-                    }
-                    
-                    await tx.returnItem.update({ 
-                        where: { id: oldItem.id },
-                        data: { 
-                            quantity: newItem.quantity, 
-                            refundAmount: refundAmountForItem
-                        }
-                    });
-
-                } else { // ADD new item to the return
-                    await tx.product.update({
-                        where: { id: originalOrderItem.productId },
-                        data: { currentStock: { increment: newItem.quantity } },
-                    });
-
-                    await tx.returnItem.create({
-                        data: {
-                            returnOrderId: returnId,
-                            orderItemId: newItem.orderItemId,
-                            productId: originalOrderItem.productId,
-                            quantity: newItem.quantity,
-                            unitPrice: originalOrderItem.price,
-                            refundAmount: refundAmountForItem,
-                        }
-                    });
-                }
-                finalTotalRefund += refundAmountForItem;
-            }
-
-            // Step 4: Update the parent ReturnOrder with new total, reason, and notes
-            await tx.returnOrder.update({
-                where: { id: returnId },
-                data: {
-                    reason: reason,
-                    notes: notes,
-                    totalRefund: finalTotalRefund,
-                },
-            });
-
-            // Step 5: Create, Update, or Delete the associated Cash Payment
-            const paymentDescription = `استرداد مرتجع #${returnOrder.returnNo} للأوردر #${returnOrder.originalOrder.orderNo}`;
-            const existingPayment = await tx.payment.findFirst({ where: { description: paymentDescription, type: 'OUT' } });
-
-            if (finalTotalRefund > 0) {
-                 if (existingPayment) {
-                    await tx.payment.update({ 
-                        where: { id: existingPayment.id },
-                        data: { amount: finalTotalRefund }
-                    });
-                 } else if (returnOrder.safeId) { 
-                      await tx.payment.create({
-                        data: {
-                            type: 'OUT',
-                            amount: finalTotalRefund,
-                            currency: returnOrder.originalOrder.currency || 'EGP',
-                            safeId: returnOrder.safeId,
-                            userId: returnOrder.userId,
-                            customerId: returnOrder.originalOrder.customerId,
-                            description: paymentDescription,
-                        },
-                    });
-                 }
-            } else if (existingPayment) {
-                await tx.payment.delete({ where: { id: existingPayment.id } });
-            }
-
-            return { success: true };
+    const updated = await prisma.$transaction(
+      async (tx) => {
+        const returnOrder = await tx.returnOrder.findUnique({
+          where: { id: returnId },
+          include: {
+            items: { include: { product: true } },
+            originalOrder: { include: { customer: true } },
+            safe: true,
+          },
         });
 
-    } catch (error: any) {
-        console.error("Error updating return order:", error);
-        return { success: false, error: error.message || "فشل تحديث المرتجع" };
-    } finally {
-        revalidatePath(`/admin/returns`);
-        revalidatePath(`/admin/returns/${returnId}/edit`);
-        revalidatePath(`/admin/products`);
-        revalidatePath(`/admin/cash-management`);
-    }
+        if (!returnOrder) throw new Error("لم يتم العثور على المرتجع.");
+        if (returnOrder.status === "CANCELLED") {
+          throw new Error("لا يمكن تعديل مرتجع ملغي.");
+        }
+        if (returnOrder.type === "EXCHANGE") {
+          throw new Error(
+            "تعديل مرتجعات الاستبدال غير مدعوم. ألغِ الاستبدال وأعد إنشاءه بالقيم الصحيحة."
+          );
+        }
+
+        const warehouseId =
+          returnOrder.warehouseId || returnOrder.originalOrder.warehouseId || null;
+        if (!warehouseId) {
+          throw new Error("المخزن المستلم للمرتجع غير محدد.");
+        }
+
+        const currency = returnOrder.originalOrder.currency || "EGP";
+        const oldOrderJournal = await tx.journalEntry.findFirst({
+          where: { reference: `ORD-${returnOrder.originalOrder.orderNo}` },
+          include: { lines: true },
+        });
+        const exchangeRate =
+          currency === "EGP"
+            ? 1
+            : oldOrderJournal?.lines.find(
+                (line) => line.currency === currency && line.exchangeRate > 0
+              )?.exchangeRate || 0;
+
+        if (currency !== "EGP" && exchangeRate <= 0) {
+          throw new Error(
+            "لا يمكن ترحيل مرتجع بعملة أجنبية من غير سعر صرف معروف للأوردر الأصلي."
+          );
+        }
+
+        const oldItemsMap = new Map(returnOrder.items.map((item) => [item.id, item]));
+        const newItemsFromClient = newItems || [];
+
+        // Validate cumulative returned quantities excluding this return.
+        const requestedByOrderItem = new Map<string, number>();
+        for (const item of newItemsFromClient) {
+          const quantity = Number(item.quantity) || 0;
+          if (quantity <= 0) throw new Error("كمية المرتجع يجب أن تكون أكبر من صفر");
+          requestedByOrderItem.set(
+            item.orderItemId,
+            (requestedByOrderItem.get(item.orderItemId) || 0) + quantity
+          );
+        }
+
+        const otherReturns = await tx.returnItem.findMany({
+          where: {
+            orderItemId: { in: Array.from(requestedByOrderItem.keys()) },
+            returnOrderId: { not: returnId },
+            returnOrder: { status: { not: "CANCELLED" } },
+          },
+          select: { orderItemId: true, quantity: true },
+        });
+        const returnedElsewhere = new Map<string, number>();
+        for (const item of otherReturns) {
+          returnedElsewhere.set(
+            item.orderItemId,
+            (returnedElsewhere.get(item.orderItemId) || 0) + item.quantity
+          );
+        }
+
+        let finalTotalRefund = 0;
+        let finalReturnedCogs = 0;
+        const normalizedItems: any[] = [];
+
+        for (const newItem of newItemsFromClient) {
+          const originalOrderItem = await tx.orderItem.findUnique({
+            where: { id: newItem.orderItemId },
+            include: { product: true },
+          });
+
+          if (!originalOrderItem || originalOrderItem.orderId !== returnOrder.originalOrderId) {
+            throw new Error("أحد الأصناف غير موجود في الفاتورة الأصلية.");
+          }
+
+          const requestedTotal = requestedByOrderItem.get(newItem.orderItemId) || 0;
+          const elsewhere = returnedElsewhere.get(newItem.orderItemId) || 0;
+          if (elsewhere + requestedTotal > originalOrderItem.quantity) {
+            throw new Error(
+              `كمية الصنف ${originalOrderItem.product.modelNo} تتجاوز المتبقي من الكمية المشتراة.`
+            );
+          }
+
+          const quantity = Number(newItem.quantity) || 0;
+          const netUnitPrice = roundMoney2(
+            originalOrderItem.price *
+              (1 - (originalOrderItem.discountPercent || 0) / 100)
+          );
+          const refundAmount = roundMoney2(quantity * netUnitPrice);
+
+          finalTotalRefund += refundAmount;
+          finalReturnedCogs += quantity * (Number(originalOrderItem.product.cost) || 0);
+          normalizedItems.push({
+            ...newItem,
+            quantity,
+            productId: originalOrderItem.productId,
+            unitPrice: netUnitPrice,
+            refundAmount,
+          });
+        }
+
+        finalTotalRefund = roundMoney2(finalTotalRefund);
+        finalReturnedCogs = roundMoney2(finalReturnedCogs);
+
+        const newItemIds = new Set(
+          normalizedItems
+            .map((item) => item.id)
+            .filter((id) => id && !String(id).startsWith("new-"))
+        );
+        const itemsToDelete = returnOrder.items.filter(
+          (oldItem) => !newItemIds.has(oldItem.id)
+        );
+
+        for (const item of itemsToDelete) {
+          await tx.product.update({
+            where: { id: item.productId },
+            data: { currentStock: { decrement: item.quantity } },
+          });
+          await adjustWarehouseStock(tx, warehouseId, item.productId, -item.quantity);
+          await tx.returnItem.delete({ where: { id: item.id } });
+        }
+
+        for (const newItem of normalizedItems) {
+          if (newItem.id && !String(newItem.id).startsWith("new-")) {
+            const oldItem = oldItemsMap.get(newItem.id);
+            if (!oldItem) throw new Error("أحد أصناف المرتجع غير موجود.");
+
+            const quantityDifference = newItem.quantity - oldItem.quantity;
+            if (quantityDifference !== 0) {
+              await tx.product.update({
+                where: { id: oldItem.productId },
+                data: { currentStock: { increment: quantityDifference } },
+              });
+              await adjustWarehouseStock(
+                tx,
+                warehouseId,
+                oldItem.productId,
+                quantityDifference
+              );
+            }
+
+            await tx.returnItem.update({
+              where: { id: oldItem.id },
+              data: {
+                quantity: newItem.quantity,
+                unitPrice: newItem.unitPrice,
+                refundAmount: newItem.refundAmount,
+              },
+            });
+          } else {
+            await tx.product.update({
+              where: { id: newItem.productId },
+              data: { currentStock: { increment: newItem.quantity } },
+            });
+            await adjustWarehouseStock(
+              tx,
+              warehouseId,
+              newItem.productId,
+              newItem.quantity
+            );
+
+            await tx.returnItem.create({
+              data: {
+                returnOrderId: returnId,
+                orderItemId: newItem.orderItemId,
+                productId: newItem.productId,
+                quantity: newItem.quantity,
+                unitPrice: newItem.unitPrice,
+                refundAmount: newItem.refundAmount,
+              },
+            });
+          }
+        }
+
+        await tx.returnOrder.update({
+          where: { id: returnId },
+          data: {
+            reason,
+            notes,
+            totalRefund: finalTotalRefund,
+            warehouseId,
+          },
+        });
+
+        // Replace the cash refund document when refund is cash.
+        const paymentDescription = `استرداد مرتجع #${returnOrder.returnNo} للأوردر #${returnOrder.originalOrder.orderNo}`;
+        const existingPayment = await tx.payment.findFirst({
+          where: { description: paymentDescription, type: "OUT" },
+        });
+
+        if (returnOrder.refundMethod === "CASH" && finalTotalRefund > 0) {
+          if (!returnOrder.safeId) {
+            throw new Error("خزنة الاسترداد غير محددة لهذا المرتجع.");
+          }
+          if (existingPayment) {
+            await tx.payment.update({
+              where: { id: existingPayment.id },
+              data: {
+                amount: finalTotalRefund,
+                currency,
+                safeId: returnOrder.safeId,
+                customerId: returnOrder.originalOrder.customerId,
+              },
+            });
+          } else {
+            await tx.payment.create({
+              data: {
+                type: "OUT",
+                amount: finalTotalRefund,
+                currency,
+                safeId: returnOrder.safeId,
+                userId: returnOrder.userId,
+                customerId: returnOrder.originalOrder.customerId,
+                description: paymentDescription,
+                createdAt: returnOrder.date,
+              },
+            });
+          }
+        } else if (existingPayment) {
+          await tx.payment.delete({ where: { id: existingPayment.id } });
+        }
+
+        // Repost return journals with the updated values.
+        await deleteReturnJournals(tx, returnOrder.returnNo);
+        await postSalesReturnToLedger(tx, {
+          returnNo: returnOrder.returnNo,
+          returnId: returnOrder.id,
+          customerId: returnOrder.originalOrder.customerId,
+          customerName: returnOrder.originalOrder.customer.name,
+          refundAmount: finalTotalRefund,
+          isCash: returnOrder.refundMethod === "CASH",
+          safeId: returnOrder.refundMethod === "CASH" ? returnOrder.safeId : null,
+          safeName: returnOrder.safe?.name,
+          cogsAmount: finalReturnedCogs,
+          currency,
+          exchangeRate,
+          date: returnOrder.date,
+          userId: returnOrder.userId,
+        });
+
+        return returnOrder;
+      },
+      {
+        maxWait: 15000,
+        timeout: 90000,
+      }
+    );
+
+    revalidateReturnPaths(updated.originalOrder.customerId);
+    revalidatePath(`/admin/returns/${returnId}/edit`);
+    return { success: true };
+  } catch (error: any) {
+    console.error("Error updating return order:", error);
+    return { success: false, error: error.message || "فشل تحديث المرتجع" };
+  }
 }
+
 
 // ==========================================
 // 6. تقرير دفتر الأستاذ للعميل
@@ -1888,80 +2809,161 @@ export async function updateEmployee(id: string, data: { name?: string; phone?: 
   }
 }
 
-export async function createEmployeePayment(data: { employeeId: string; amount: number; description: string; safeId: string; transactionDate: Date; }, createdById: string) {
-    const { employeeId, amount, description, safeId, transactionDate } = data;
-    if (!employeeId || !amount || !safeId) {
-        return { success: false, error: "بيانات غير مكتملة." };
-    }
+export async function createEmployeePayment(
+  data: {
+    employeeId: string;
+    amount: number;
+    description: string;
+    safeId: string;
+    transactionDate: Date;
+  },
+  createdById: string
+) {
+  const { employeeId, amount, description, safeId, transactionDate } = data;
+  const paymentAmount = roundMoney2(Math.abs(Number(amount) || 0));
 
-    try {
-        const result = await prisma.$transaction(async (tx) => {
-            // 1. Create a negative transaction for the employee (Debit)
-            const transaction = await tx.employeeTransaction.create({
-                data: {
-                    employeeId,
-                    amount: -Math.abs(amount), // Negative for debit
-                    description,
-                    safeId,
-                    createdById,
-                    transactionDate
-                }
-            });
+  if (!employeeId || paymentAmount <= 0 || !safeId || !createdById) {
+    return { success: false, error: "بيانات غير مكتملة." };
+  }
 
-            // 2. Create a corresponding general OUT payment from the safe
-            await tx.payment.create({
-                data: {
-                    type: 'OUT',
-                    amount: Math.abs(amount),
-                    currency: 'EGP', 
-                    safeId,
-                    userId: createdById,
-                    description: `صرف للموظف: ${description}`,
-                    createdAt: transactionDate
-                },
-            });
+  try {
+    const result = await prisma.$transaction(async (tx) => {
+      const [employee, safe, balanceAggregate] = await Promise.all([
+        tx.employee.findUnique({ where: { id: employeeId } }),
+        tx.safe.findUnique({ where: { id: safeId }, select: { id: true, name: true } }),
+        tx.employeeTransaction.aggregate({
+          where: { employeeId },
+          _sum: { amount: true },
+        }),
+      ]);
 
-            return transaction;
-        });
+      if (!employee) throw new Error("الموظف غير موجود.");
+      if (!safe) throw new Error("الخزنة غير موجودة.");
 
-        revalidatePath("/admin/employees");
-        revalidatePath(`/admin/employees/${employeeId}/ledger`);
-        revalidatePath('/admin/cash-management');
-        return { success: true, data: result };
+      const date = transactionDate ? new Date(transactionDate) : new Date();
+      const currentBalance = roundMoney2(balanceAggregate._sum.amount || 0);
+      const payableAmount = roundMoney2(
+        Math.min(Math.max(currentBalance, 0), paymentAmount)
+      );
+      const advanceAmount = roundMoney2(paymentAmount - payableAmount);
+      const paymentDescription = description || `صرف للموظف: ${employee.name}`;
 
-    } catch (error: any) {
-        console.error("Error creating employee payment:", error);
-        return { success: false, error: error.message };
-    }
+      const transaction = await tx.employeeTransaction.create({
+        data: {
+          employeeId,
+          amount: -paymentAmount,
+          description: paymentDescription,
+          safeId,
+          createdById,
+          transactionDate: date,
+        },
+      });
+
+      const payment = await tx.payment.create({
+        data: {
+          type: "OUT",
+          amount: paymentAmount,
+          currency: "EGP",
+          safeId,
+          userId: createdById,
+          description: `صرف للموظف: ${paymentDescription}`,
+          createdAt: date,
+        },
+      });
+
+      await postEmployeePaymentToLedger(tx, {
+        receiptNo: payment.receiptNo,
+        paymentId: payment.id,
+        employeeId,
+        employeeName: employee.name,
+        amount: paymentAmount,
+        payableAmount,
+        advanceAmount,
+        safeId,
+        safeName: safe.name,
+        description: paymentDescription,
+        date,
+        userId: createdById,
+      });
+
+      return transaction;
+    });
+
+    revalidatePath("/admin/employees");
+    revalidatePath(`/admin/employees/${employeeId}/ledger`);
+    revalidatePath("/admin/cash-management");
+    revalidatePath("/admin/chart-of-accounts");
+    revalidatePath("/admin/journal-entries");
+    revalidatePath("/admin/reports/financial");
+
+    return { success: true, data: JSON.parse(JSON.stringify(result)) };
+  } catch (error: any) {
+    console.error("Error creating employee payment:", error);
+    return { success: false, error: error.message || "فشل صرف مبلغ الموظف" };
+  }
 }
 
-export async function createSalaryCredit(data: { employeeId: string; amount: number; description: string; transactionDate: Date; }, createdById: string) {
-    const { employeeId, amount, description, transactionDate } = data;
-    if (!employeeId || !amount) {
-        return { success: false, error: "بيانات غير مكتملة." };
-    }
+export async function createSalaryCredit(
+  data: {
+    employeeId: string;
+    amount: number;
+    description: string;
+    transactionDate: Date;
+  },
+  createdById: string
+) {
+  const { employeeId, amount, description, transactionDate } = data;
+  const salaryAmount = roundMoney2(Math.abs(Number(amount) || 0));
 
-    try {
-        const transaction = await prisma.employeeTransaction.create({
-            data: {
-                employeeId,
-                amount: Math.abs(amount), // Positive for credit
-                description,
-                createdById,
-                transactionDate,
-                safeId: null // Not a cash transaction
-            }
-        });
+  if (!employeeId || salaryAmount <= 0 || !createdById) {
+    return { success: false, error: "بيانات غير مكتملة." };
+  }
 
-        revalidatePath("/admin/employees");
-        revalidatePath(`/admin/employees/${employeeId}/ledger`);
-        return { success: true, data: transaction };
+  try {
+    const transaction = await prisma.$transaction(async (tx) => {
+      const employee = await tx.employee.findUnique({ where: { id: employeeId } });
+      if (!employee) throw new Error("الموظف غير موجود.");
 
-    } catch (error: any) {
-        console.error("Error creating salary credit:", error);
-        return { success: false, error: error.message };
-    }
+      const date = transactionDate ? new Date(transactionDate) : new Date();
+      const salaryDescription = description || `استحقاق راتب: ${employee.name}`;
+
+      const createdTransaction = await tx.employeeTransaction.create({
+        data: {
+          employeeId,
+          amount: salaryAmount,
+          description: salaryDescription,
+          createdById,
+          transactionDate: date,
+          safeId: null,
+        },
+      });
+
+      await postSalaryAccrualToLedger(tx, {
+        employeeId,
+        employeeName: employee.name,
+        amount: salaryAmount,
+        description: salaryDescription,
+        date,
+        userId: createdById,
+        reference: `SAL-${createdTransaction.id}`,
+      });
+
+      return createdTransaction;
+    });
+
+    revalidatePath("/admin/employees");
+    revalidatePath(`/admin/employees/${employeeId}/ledger`);
+    revalidatePath("/admin/chart-of-accounts");
+    revalidatePath("/admin/journal-entries");
+    revalidatePath("/admin/reports/financial");
+
+    return { success: true, data: JSON.parse(JSON.stringify(transaction)) };
+  } catch (error: any) {
+    console.error("Error creating salary credit:", error);
+    return { success: false, error: error.message || "فشل تسجيل استحقاق الراتب" };
+  }
 }
+
 
 export async function getEmployeeLedger(employeeId: string) {
   if (!employeeId) return { success: false, error: 'لم يتم تحديد الموظف' };

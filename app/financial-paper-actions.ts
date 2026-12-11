@@ -4,7 +4,7 @@ import { prisma } from '@/lib/prisma'
 import { getServerSession } from 'next-auth'
 import { authOptions } from '@/auth'
 import { revalidatePath } from 'next/cache'
-import { postCheckActionToLedger, removeAutoEntriesByReferences } from '@/lib/accounting-engine'
+import { ERP_CODES, postCheckActionToLedger, postOpeningBalanceToLedger, removeAutoEntriesByReferences } from '@/lib/accounting-engine'
 
 async function checkAuthorizedUser() {
   const session = await getServerSession(authOptions)
@@ -103,43 +103,80 @@ export async function createBankAccount(data: {
   branch?: string
   currency?: string
   initialBalance?: number
+  exchangeRate?: number
 }) {
   try {
-    await checkAccountingAuthSafe()
+    const user = await checkAccountingAuthSafe()
 
     if (!data.bankName || !data.accountNumber) {
       return { success: false, error: 'اسم البنك ورقم الحساب مطلوبان' }
     }
 
     const initialBal = Number(data.initialBalance) || 0
-
-    const bank = await prisma.bankAccount.create({
-      data: {
-        bankName: data.bankName.trim(),
-        accountNumber: data.accountNumber.trim(),
-        branch: data.branch?.trim() || '',
-        currency: data.currency || 'EGP',
-        balance: initialBal,
-      },
-    })
-
-    if (initialBal > 0) {
-      await prisma.bankTransaction.create({
-        data: {
-          bankAccountId: bank.id,
-          type: 'DEPOSIT',
-          amount: initialBal,
-          description: 'رصيد افتتاحي للحساب البنكي',
-        },
-      })
+    const currency = data.currency || 'EGP'
+    const exchangeRate = currency === 'EGP' ? 1 : Number(data.exchangeRate) || 0
+    if (initialBal !== 0 && currency !== 'EGP' && exchangeRate <= 0) {
+      return {
+        success: false,
+        error: 'يجب إدخال سعر صرف العملة قبل تسجيل رصيد بنكي افتتاحي بعملة أجنبية.',
+      }
     }
 
+    const bank = await prisma.$transaction(async (tx) => {
+      const createdBank = await tx.bankAccount.create({
+        data: {
+          bankName: data.bankName.trim(),
+          accountNumber: data.accountNumber.trim(),
+          branch: data.branch?.trim() || '',
+          currency,
+          balance: initialBal,
+        },
+      })
+
+      if (initialBal !== 0) {
+        const openingDate = new Date()
+        await tx.bankTransaction.create({
+          data: {
+            bankAccountId: createdBank.id,
+            type: initialBal > 0 ? 'DEPOSIT' : 'WITHDRAWAL',
+            amount: Math.abs(initialBal),
+            description: 'رصيد افتتاحي للحساب البنكي',
+            reference: `OPEN-BANK-${createdBank.id}`,
+            transactionDate: openingDate,
+          },
+        })
+
+        await postOpeningBalanceToLedger(tx, {
+          reference: `OPEN-BANK-${createdBank.id}`,
+          sourceId: createdBank.id,
+          description: `رصيد افتتاحي للحساب البنكي: ${createdBank.bankName} - ${createdBank.accountNumber}`,
+          accountCode: ERP_CODES.BANKS_MAIN,
+          accountName: `بنك: ${createdBank.bankName} - ${createdBank.accountNumber}`,
+          accountType: 'BANK',
+          accountId: createdBank.id,
+          chartAccountId: createdBank.chartAccountId,
+          amount: Math.abs(initialBal),
+          balanceType: initialBal > 0 ? 'DEBIT' : 'CREDIT',
+          currency,
+          exchangeRate,
+          date: openingDate,
+          userId: user.id,
+        })
+      }
+
+      return createdBank
+    })
+
     revalidatePath('/admin/financial-papers')
+    revalidatePath('/admin/chart-of-accounts')
+    revalidatePath('/admin/journal-entries')
+    revalidatePath('/admin/reports/financial')
     return { success: true, bank }
   } catch (error: any) {
     return { success: false, error: error.message || 'رقم الحساب مسجل مسبقاً لهذا البنك' }
   }
 }
+
 
 async function checkAccountingAuthSafe() {
   return checkAuthorizedUser()
@@ -536,3 +573,4 @@ export async function getChecks(filter?: {
     return { success: false, error: error.message }
   }
 }
+

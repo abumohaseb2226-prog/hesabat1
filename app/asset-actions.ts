@@ -4,7 +4,7 @@ import { prisma } from '@/lib/prisma'
 import { getServerSession } from 'next-auth'
 import { authOptions } from '@/auth'
 import { revalidatePath } from 'next/cache'
-import { postFixedAssetToLedger, removeAutoEntriesByReferences } from '@/lib/accounting-engine'
+import { postAssetDisposalToLedger, postDepreciationToLedger, postFixedAssetToLedger, removeAutoEntriesByReferences } from '@/lib/accounting-engine'
 
 async function checkAccountingAuth() {
   const session = await getServerSession(authOptions)
@@ -202,6 +202,14 @@ export async function createFixedAsset(data: {
 export async function updateAssetStatus(assetId: string, status: string, notes?: string) {
   try {
     await checkAccountingAuth()
+
+    if (['SOLD', 'DISPOSED', 'SCRAPPED'].includes(status)) {
+      return {
+        success: false,
+        error: 'بيع أو استبعاد الأصل يجب أن يتم من عملية الاستبعاد المحاسبية حتى يُرحّل مجمع الإهلاك والحصيلة والربح أو الخسارة.',
+      }
+    }
+
     await prisma.fixedAsset.update({
       where: { id: assetId },
       data: {
@@ -216,6 +224,208 @@ export async function updateAssetStatus(assetId: string, status: string, notes?:
   }
 }
 
+export async function runMonthlyDepreciation(year: number, month: number) {
+  try {
+    const user = await checkAccountingAuth()
+    if (!year || month < 1 || month > 12) {
+      return { success: false, error: 'السنة أو الشهر غير صحيح' }
+    }
+
+    const periodEnd = new Date(year, month, 0, 12, 0, 0)
+    const periodKey = `${year}-${String(month).padStart(2, '0')}`
+
+    const result = await prisma.$transaction(async (tx) => {
+      const assets = await tx.fixedAsset.findMany({
+        where: {
+          status: { notIn: ['SOLD', 'DISPOSED', 'SCRAPPED'] },
+          depreciationRate: { gt: 0 },
+          currentValue: { gt: 0 },
+          purchaseDate: { lte: periodEnd },
+        },
+      })
+
+      let postedCount = 0
+      let skippedCount = 0
+      let totalDepreciation = 0
+
+      for (const asset of assets) {
+        const reference = `DEP-${asset.assetCode}-${periodKey}`
+        const existing = await tx.journalEntry.findFirst({ where: { reference } })
+        if (existing) {
+          skippedCount++
+          continue
+        }
+
+        const monthlyAmount = Math.min(
+          asset.currentValue,
+          Math.round(((asset.purchaseCost * asset.depreciationRate) / 100 / 12) * 100) / 100
+        )
+        if (monthlyAmount <= 0) {
+          skippedCount++
+          continue
+        }
+
+        await postDepreciationToLedger(tx, {
+          assetId: asset.id,
+          assetCode: asset.assetCode,
+          assetName: asset.name,
+          amount: monthlyAmount,
+          reference,
+          date: periodEnd,
+          userId: user.id,
+        })
+
+        await tx.fixedAsset.update({
+          where: { id: asset.id },
+          data: { currentValue: { decrement: monthlyAmount } },
+        })
+
+        postedCount++
+        totalDepreciation += monthlyAmount
+      }
+
+      return { postedCount, skippedCount, totalDepreciation }
+    })
+
+    revalidatePath('/admin/assets')
+    revalidatePath('/admin/chart-of-accounts')
+    revalidatePath('/admin/journal-entries')
+    revalidatePath('/admin/reports/financial')
+
+    return {
+      success: true,
+      ...result,
+      message: `تم ترحيل إهلاك ${result.postedCount} أصل عن شهر ${periodKey} بإجمالي ${result.totalDepreciation.toLocaleString()} ج.م`,
+    }
+  } catch (error: any) {
+    console.error('Error running depreciation:', error)
+    return { success: false, error: error.message || 'فشل ترحيل الإهلاك الشهري' }
+  }
+}
+
+export async function disposeFixedAsset(
+  assetId: string,
+  data: {
+    saleAmount?: number
+    safeId?: string | null
+    bankAccountId?: string | null
+    date?: string
+    notes?: string
+  }
+) {
+  try {
+    const user = await checkAccountingAuth()
+    const saleAmount = Math.max(0, Number(data.saleAmount) || 0)
+    const disposalDate = data.date ? new Date(data.date) : new Date()
+
+    if (saleAmount > 0 && !data.safeId && !data.bankAccountId) {
+      return { success: false, error: 'يجب اختيار خزنة أو حساب بنكي لحصيلة بيع الأصل' }
+    }
+    if (data.safeId && data.bankAccountId) {
+      return { success: false, error: 'اختر خزنة أو حساباً بنكياً واحداً لحصيلة البيع' }
+    }
+
+    const asset = await prisma.$transaction(async (tx) => {
+      const existingAsset = await tx.fixedAsset.findUnique({ where: { id: assetId } })
+      if (!existingAsset) throw new Error('الأصل غير موجود')
+      if (['SOLD', 'DISPOSED', 'SCRAPPED'].includes(existingAsset.status)) {
+        throw new Error('الأصل مستبعد بالفعل')
+      }
+
+      const existingDisposal = await tx.journalEntry.findFirst({
+        where: { reference: `DISP-${existingAsset.assetCode}` },
+      })
+      if (existingDisposal) throw new Error('قيد استبعاد الأصل موجود بالفعل')
+
+      const [safe, bank] = await Promise.all([
+        data.safeId
+          ? tx.safe.findUnique({ where: { id: data.safeId }, select: { id: true, name: true } })
+          : Promise.resolve(null),
+        data.bankAccountId
+          ? tx.bankAccount.findUnique({
+              where: { id: data.bankAccountId },
+              select: { id: true, bankName: true },
+            })
+          : Promise.resolve(null),
+      ])
+      if (data.safeId && !safe) throw new Error('الخزنة غير موجودة')
+      if (data.bankAccountId && !bank) throw new Error('الحساب البنكي غير موجود')
+
+      await postAssetDisposalToLedger(tx, {
+        assetId: existingAsset.id,
+        assetCode: existingAsset.assetCode,
+        assetName: existingAsset.name,
+        category: existingAsset.category,
+        purchaseCost: existingAsset.purchaseCost,
+        currentValue: existingAsset.currentValue,
+        saleAmount,
+        safeId: data.safeId || null,
+        safeName: safe?.name,
+        bankAccountId: data.bankAccountId || null,
+        bankName: bank?.bankName,
+        date: disposalDate,
+        userId: user.id,
+      })
+
+      if (saleAmount > 0 && data.safeId) {
+        await tx.payment.create({
+          data: {
+            type: 'IN',
+            amount: saleAmount,
+            currency: 'EGP',
+            safeId: data.safeId,
+            userId: user.id,
+            description: `حصيلة بيع أصل ثابت: ${existingAsset.name} (كود: ${existingAsset.assetCode})`,
+            createdAt: disposalDate,
+          },
+        })
+      }
+
+      if (saleAmount > 0 && data.bankAccountId) {
+        await tx.bankAccount.update({
+          where: { id: data.bankAccountId },
+          data: { balance: { increment: saleAmount } },
+        })
+        await tx.bankTransaction.create({
+          data: {
+            bankAccountId: data.bankAccountId,
+            type: 'DEPOSIT',
+            amount: saleAmount,
+            description: `حصيلة بيع أصل ثابت: ${existingAsset.name} (كود: ${existingAsset.assetCode})`,
+            reference: `DISP-${existingAsset.assetCode}`,
+            transactionDate: disposalDate,
+          },
+        })
+      }
+
+      return tx.fixedAsset.update({
+        where: { id: assetId },
+        data: {
+          status: saleAmount > 0 ? 'SOLD' : 'DISPOSED',
+          currentValue: 0,
+          notes: data.notes || existingAsset.notes,
+        },
+      })
+    })
+
+    revalidatePath('/admin/assets')
+    revalidatePath('/admin/cash-management')
+    revalidatePath('/admin/chart-of-accounts')
+    revalidatePath('/admin/journal-entries')
+    revalidatePath('/admin/reports/financial')
+
+    return {
+      success: true,
+      asset,
+      message: `تم استبعاد الأصل (${asset.name}) وترحيل قيد الاستبعاد بنجاح`,
+    }
+  } catch (error: any) {
+    console.error('Error disposing fixed asset:', error)
+    return { success: false, error: error.message || 'فشل استبعاد الأصل' }
+  }
+}
+
+
 export async function deleteFixedAsset(assetId: string) {
   try {
     await checkAccountingAuth()
@@ -226,6 +436,13 @@ export async function deleteFixedAsset(assetId: string) {
 
     if (!asset) {
       return { success: false, error: 'الأصل غير موجود' }
+    }
+
+    if (['SOLD', 'DISPOSED', 'SCRAPPED'].includes(asset.status)) {
+      return {
+        success: false,
+        error: 'لا يمكن حذف أصل مستبعد لأن له قيد بيع أو استبعاد وحصيلة نقدية مرتبطة.',
+      }
     }
 
     await prisma.$transaction(async (tx) => {
@@ -255,8 +472,21 @@ export async function deleteFixedAsset(assetId: string) {
         })
       }
 
-      // حذف قيد الأصل وعكس أثره على شجرة الحسابات
-      await removeAutoEntriesByReferences(tx, [`AST-${asset.assetCode}`])
+      // حذف قيود شراء وإهلاك الأصل وعكس أثرها على شجرة الحسابات
+      const assetJournals = await tx.journalEntry.findMany({
+        where: {
+          OR: [
+            { sourceId: asset.id },
+            { reference: `AST-${asset.assetCode}` },
+            { reference: { startsWith: `DEP-${asset.assetCode}-` } },
+          ],
+        },
+        select: { reference: true },
+      })
+      await removeAutoEntriesByReferences(
+        tx,
+        assetJournals.map((entry) => entry.reference).filter(Boolean) as string[]
+      )
 
       await tx.fixedAsset.delete({
         where: { id: asset.id },
@@ -276,3 +506,4 @@ export async function deleteFixedAsset(assetId: string) {
     return { success: false, error: error.message || 'فشل حذف الأصل' }
   }
 }
+

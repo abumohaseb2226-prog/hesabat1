@@ -4,7 +4,7 @@ import { prisma } from '@/lib/prisma'
 import { getServerSession } from 'next-auth'
 import { authOptions } from '@/auth'
 import { revalidatePath } from 'next/cache'
-import { postOtherAccountToLedger } from '@/lib/accounting-engine'
+import { ERP_CODES, postOpeningBalanceToLedger, postOtherAccountToLedger } from '@/lib/accounting-engine'
 
 async function checkAccountingAuth() {
   const session = await getServerSession(authOptions)
@@ -74,14 +74,38 @@ export async function createOtherAccount(data: {
       })
 
       if (initBal !== 0) {
+        const openingDate = new Date()
         await tx.accountTransaction.create({
           data: {
             accountId: acc.id,
             type: 'ADJUSTMENT',
             amount: Math.abs(initBal),
             description: 'رصيد افتتاحي لبداية التعامل',
+            reference: `OPEN-OTHER-${acc.id}`,
             userId: user.id,
+            transactionDate: openingDate,
           },
+        })
+
+        const isDebitBalance =
+          data.type === 'DEBTOR' ? initBal > 0 : initBal < 0
+        await postOpeningBalanceToLedger(tx, {
+          reference: `OPEN-OTHER-${acc.id}`,
+          sourceId: acc.id,
+          description: `رصيد افتتاحي لحساب: ${acc.name}`,
+          accountCode:
+            data.type === 'DEBTOR'
+              ? ERP_CODES.OTHER_DEBTORS
+              : data.type === 'PARTNER'
+                ? ERP_CODES.PARTNERS_CURRENT
+                : ERP_CODES.LOANS_CREDITORS,
+          accountName: acc.name,
+          accountType: 'OTHER_ACCOUNT',
+          accountId: acc.id,
+          amount: Math.abs(initBal),
+          balanceType: isDebitBalance ? 'DEBIT' : 'CREDIT',
+          date: openingDate,
+          userId: user.id,
         })
       }
 
@@ -89,6 +113,9 @@ export async function createOtherAccount(data: {
     })
 
     revalidatePath('/admin/debtors-creditors')
+    revalidatePath('/admin/chart-of-accounts')
+    revalidatePath('/admin/journal-entries')
+    revalidatePath('/admin/reports/financial')
     return { success: true, account }
   } catch (error: any) {
     return { success: false, error: error.message || 'الكود مسجل مسبقاً' }
@@ -444,3 +471,4 @@ export async function getOtherAccountLedger(accountId: string) {
     return { success: false, error: error.message }
   }
 }
+

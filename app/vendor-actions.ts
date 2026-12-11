@@ -4,6 +4,7 @@ import { prisma } from '@/lib/prisma'
 import { getServerSession } from 'next-auth'
 import { authOptions } from '@/auth'
 import { revalidatePath } from 'next/cache'
+import { ERP_CODES, postManualVendorPurchaseToLedger, postOpeningBalanceToLedger, removeAutoEntriesByReferences } from '@/lib/accounting-engine'
 
 // =========================================================================
 // 1. جلب كل الموردين مع احتساب الرصيد الصافي الحالي لكل مورد بدقة
@@ -204,18 +205,33 @@ export async function addVendor(data: {
       })
 
       if (initBal > 0) {
-        await tx.vendorTransaction.create({
+        const openingDate = new Date('2020-01-01T00:00:00.000Z')
+        const openingTransaction = await tx.vendorTransaction.create({
           data: {
             vendorId: createdVendor.id,
             type: isCredit ? 'OPENING_CREDIT' : 'OPENING_DEBIT',
             amount: initBal,
             reference: 'رصيد افتتاحي',
-            description: isCredit 
-              ? `رصيد افتتاحي سابق للمورد (دائن - له علينا)` 
+            description: isCredit
+              ? `رصيد افتتاحي سابق للمورد (دائن - له علينا)`
               : `رصيد افتتاحي سابق للمورد (مدين - عليه لنا)`,
             userId: session.user.image as string,
-            createdAt: new Date('2020-01-01T00:00:00.000Z')
+            createdAt: openingDate
           }
+        })
+
+        await postOpeningBalanceToLedger(tx, {
+          reference: `OPEN-VENDOR-${openingTransaction.id}`,
+          sourceId: openingTransaction.id,
+          description: `رصيد افتتاحي للمورد: ${createdVendor.name}`,
+          accountCode: isCredit ? ERP_CODES.VENDORS : ERP_CODES.VENDOR_ADVANCES,
+          accountName: `مورد: ${createdVendor.name}`,
+          accountType: 'VENDOR',
+          accountId: createdVendor.id,
+          amount: initBal,
+          balanceType: isCredit ? 'CREDIT' : 'DEBIT',
+          date: openingDate,
+          userId: session.user.image as string,
         })
       }
 
@@ -290,27 +306,89 @@ export async function recordVendorPurchase(data: {
   amount: number
   description?: string
   reference?: string
+  warehouseId?: string
 }, userId: string) {
   try {
-    const transaction = await prisma.vendorTransaction.create({
-      data: {
-        vendorId: data.vendorId,
-        productId: data.productId,
-        quantity: data.quantity,
-        amount: data.amount,
-        description: data.description,
-        reference: data.reference,
-        type: 'PURCHASE',
+    const amount = Math.abs(Number(data.amount) || 0)
+    if (!data.vendorId || amount <= 0 || !userId) {
+      return { success: false, error: 'بيانات فاتورة الشراء غير مكتملة' }
+    }
+
+    const transaction = await prisma.$transaction(async (tx) => {
+      const vendor = await tx.vendor.findUnique({ where: { id: data.vendorId } })
+      if (!vendor) throw new Error('المورد غير موجود')
+
+      const createdTransaction = await tx.vendorTransaction.create({
+        data: {
+          vendorId: data.vendorId,
+          productId: data.productId,
+          quantity: data.quantity,
+          amount,
+          description: data.description,
+          reference: data.reference,
+          type: 'PURCHASE',
+          userId,
+        },
+      })
+
+      if (data.productId && Number(data.quantity) > 0) {
+        const quantity = Number(data.quantity)
+        await tx.product.update({
+          where: { id: data.productId },
+          data: {
+            stockQty: { increment: quantity },
+            currentStock: { increment: quantity },
+          },
+        })
+
+        const warehouse = data.warehouseId
+          ? await tx.warehouse.findUnique({ where: { id: data.warehouseId } })
+          : await tx.warehouse.findFirst({ where: { isDefault: true } })
+        if (warehouse) {
+          await tx.warehouseStock.upsert({
+            where: {
+              warehouseId_productId: {
+                warehouseId: warehouse.id,
+                productId: data.productId,
+              },
+            },
+            update: { quantity: { increment: quantity } },
+            create: {
+              warehouseId: warehouse.id,
+              productId: data.productId,
+              quantity,
+            },
+          })
+        }
+      }
+
+      await postManualVendorPurchaseToLedger(tx, {
+        transactionId: createdTransaction.id,
+        vendorId: vendor.id,
+        vendorName: vendor.name,
+        amount,
+        description: data.description || data.reference || null,
+        date: createdTransaction.createdAt,
         userId,
-      },
+      })
+
+      return createdTransaction
     })
 
+    revalidatePath('/admin/vendors')
+    revalidatePath(`/admin/vendors/${data.vendorId}`)
+    revalidatePath('/admin/products')
+    revalidatePath('/admin/warehouses')
+    revalidatePath('/admin/chart-of-accounts')
+    revalidatePath('/admin/journal-entries')
+    revalidatePath('/admin/reports/financial')
     return { success: true, transaction }
   } catch (error: any) {
     console.error('Error recording purchase:', error)
     return { success: false, error: error.message }
   }
 }
+
 
 // ========================================
 // 7. حساب رصيد المورد
@@ -672,24 +750,54 @@ export async function recordVendorInvoice(data: {
   notes?: string
 }, userId: string) {
   try {
-    const transaction = await prisma.vendorTransaction.create({
-      data: {
-        vendorId: data.vendorId,
-        amount: data.amount,
-        description: data.notes || `فاتورة شراء رقم ${data.invoiceNo}`,
-        reference: data.invoiceNo,
-        type: 'PURCHASE',
+    const amount = Math.abs(Number(data.amount) || 0)
+    if (!data.vendorId || !data.invoiceNo || amount <= 0 || !userId) {
+      return { success: false, error: 'بيانات فاتورة الشراء غير مكتملة' }
+    }
+
+    const transaction = await prisma.$transaction(async (tx) => {
+      const vendor = await tx.vendor.findUnique({ where: { id: data.vendorId } })
+      if (!vendor) throw new Error('المورد غير موجود')
+
+      const invoiceDate = data.date ? new Date(data.date) : new Date()
+      const description = data.notes || `فاتورة شراء رقم ${data.invoiceNo}`
+      const createdTransaction = await tx.vendorTransaction.create({
+        data: {
+          vendorId: data.vendorId,
+          amount,
+          description,
+          reference: data.invoiceNo,
+          type: 'PURCHASE',
+          userId,
+          createdAt: invoiceDate,
+        },
+      })
+
+      await postManualVendorPurchaseToLedger(tx, {
+        transactionId: createdTransaction.id,
+        vendorId: vendor.id,
+        vendorName: vendor.name,
+        amount,
+        description,
+        date: invoiceDate,
         userId,
-        createdAt: data.date ? new Date(data.date) : new Date(),
-      },
+      })
+
+      return createdTransaction
     })
 
+    revalidatePath('/admin/vendors')
+    revalidatePath(`/admin/vendors/${data.vendorId}`)
+    revalidatePath('/admin/chart-of-accounts')
+    revalidatePath('/admin/journal-entries')
+    revalidatePath('/admin/reports/financial')
     return { success: true, transaction }
   } catch (error: any) {
     console.error('Error recording invoice:', error)
     return { success: false, error: error.message }
   }
 }
+
 
 // =========================================================================
 // 12. تقرير أداء الموردين (ترتيب الأكثر مبيعاً مع تحليل أصناف كل مورد)
@@ -855,14 +963,17 @@ export async function deleteVendorOpeningBalance(transactionId: string) {
       return { success: false, error: 'حركة الرصيد الافتتاحي غير موجودة' }
     }
 
-    await prisma.vendorTransaction.delete({
-      where: { id: transactionId }
+    await prisma.$transaction(async (tx) => {
+      await removeAutoEntriesByReferences(tx, [`OPEN-VENDOR-${transactionId}`])
+      await tx.vendorTransaction.delete({ where: { id: transactionId } })
     })
 
     revalidatePath('/admin/vendors')
     revalidatePath(`/admin/vendors/${trans.vendorId}`)
     revalidatePath('/admin/reports')
     revalidatePath('/admin/reports/financial')
+    revalidatePath('/admin/chart-of-accounts')
+    revalidatePath('/admin/journal-entries')
 
     return { success: true, message: 'تم حذف الرصيد الافتتاحي للمورد وتصفيره بنجاح' }
   } catch (error: any) {
@@ -893,21 +1004,50 @@ export async function updateVendorOpeningBalance(payload: {
 
     const isCredit = payload.type === 'OPENING_CREDIT'
 
-    const updated = await prisma.vendorTransaction.update({
-      where: { id: payload.transactionId },
-      data: {
-        type: payload.type,
+    const updated = await prisma.$transaction(async (tx) => {
+      const existing = await tx.vendorTransaction.findUnique({
+        where: { id: payload.transactionId },
+        include: { vendor: true },
+      })
+      if (!existing) throw new Error('حركة الرصيد الافتتاحي غير موجودة')
+
+      const description = payload.description || (isCredit
+        ? `رصيد افتتاحي سابق للمورد (دائن - له علينا)`
+        : `رصيد افتتاحي سابق للمورد (مدين - عليه لنا)`)
+
+      const updatedTransaction = await tx.vendorTransaction.update({
+        where: { id: payload.transactionId },
+        data: {
+          type: payload.type,
+          amount: numAmt,
+          description,
+        },
+      })
+
+      await removeAutoEntriesByReferences(tx, [`OPEN-VENDOR-${payload.transactionId}`])
+      await postOpeningBalanceToLedger(tx, {
+        reference: `OPEN-VENDOR-${payload.transactionId}`,
+        sourceId: payload.transactionId,
+        description: `رصيد افتتاحي للمورد: ${existing.vendor.name}`,
+        accountCode: isCredit ? ERP_CODES.VENDORS : ERP_CODES.VENDOR_ADVANCES,
+        accountName: `مورد: ${existing.vendor.name}`,
+        accountType: 'VENDOR',
+        accountId: existing.vendorId,
         amount: numAmt,
-        description: payload.description || (isCredit 
-          ? `رصيد افتتاحي سابق للمورد (دائن - له علينا)` 
-          : `رصيد افتتاحي سابق للمورد (مدين - عليه لنا)`)
-      }
+        balanceType: isCredit ? 'CREDIT' : 'DEBIT',
+        date: existing.createdAt,
+        userId: session.user.image as string,
+      })
+
+      return updatedTransaction
     })
 
     revalidatePath('/admin/vendors')
     revalidatePath(`/admin/vendors/${updated.vendorId}`)
     revalidatePath('/admin/reports')
     revalidatePath('/admin/reports/financial')
+    revalidatePath('/admin/chart-of-accounts')
+    revalidatePath('/admin/journal-entries')
 
     return { success: true, message: 'تم تعديل الرصيد الافتتاحي للمورد بنجاح' }
   } catch (error: any) {
@@ -915,3 +1055,4 @@ export async function updateVendorOpeningBalance(payload: {
     return { success: false, error: error.message || 'فشل تعديل الرصيد الافتتاحي' }
   }
 }
+
