@@ -172,10 +172,10 @@ async function chartBalanceByCode(code: string) {
   const account = await prisma.chartAccount.findFirst({ where: { code } })
   if (!account) return 0
   const agg = await prisma.journalEntryLine.aggregate({
-    where: { chartAccountId: account.id, journalEntry: { status: 'POSTED' } },
+    where: { chartAccountId: account.id, entry: { status: 'POSTED' } },
     _sum: { debit: true, credit: true },
   })
-  return round2((agg._sum.debit || 0) - (agg._sum.credit || 0))
+  return round2((agg._sum?.debit || 0) - (agg._sum?.credit || 0))
 }
 
 export async function previewLedgerBackfill() {
